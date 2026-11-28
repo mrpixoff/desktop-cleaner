@@ -1,17 +1,21 @@
 //! Менюбар macOS и компактное окно настроек в стиле Vorssaint.
 
+use crate::archive::{ERR_FOLDER_INTO_ITSELF, ERR_NO_FILE_NAME, ERR_SOURCE_MISSING};
 use crate::config::{
-    default_archive_dir, launch_agent_status, sync_launch_agent, CleanMode, Config, Language,
-    SortMode, Timer,
+    default_archive_dir_for, default_screenshot_prefixes, launch_agent_status,
+    legacy_default_screenshot_prefixes, sync_launch_agent, CleanMode, Config, Language, SortMode,
+    Timer,
 };
-use crate::engine::run_cleanup_once;
+use crate::engine::{run_cleanup_once, ERR_ARCHIVE_IS_DESKTOP};
 use crate::journal::undo_last_batch;
+use crate::lock::{settings_marker_path, SettingsPresence};
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, FontId, Margin, RichText, Rounding, Sense, Stroke, Ui,
     ViewportCommand,
 };
 use std::error::Error;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -111,7 +115,7 @@ const EN: Strings = Strings {
     exceptions_label: "Exceptions, one per line",
     exceptions_hint: "important.docx",
     prefixes_label: "Screenshot prefixes",
-    prefixes_hint: "Screen Shot\nСнимок экрана",
+    prefixes_hint: "Screenshot\nScreen Shot",
     timer_immediate: "Archive new files immediately",
     timer_immediate_hint: "Moves new files 3 seconds after they appear.",
     timer_minutes: "Every N minutes",
@@ -212,6 +216,34 @@ fn strings(language: Language) -> &'static Strings {
     }
 }
 
+/// Переводит известные ошибки ядра на язык интерфейса.
+///
+/// Сообщения ядра намеренно хранятся на английском (это технический слой),
+/// а пользователю показываем локализованный вариант.
+fn localized_error(language: Language, err: &str) -> String {
+    if language == Language::En {
+        return err.to_string();
+    }
+
+    if err == ERR_ARCHIVE_IS_DESKTOP {
+        return "папка архива не должна совпадать с Рабочим столом".to_string();
+    }
+
+    if let Some(path) = err.strip_prefix(&format!("{ERR_FOLDER_INTO_ITSELF}: ")) {
+        return format!("нельзя переместить папку внутрь самой себя: {path}");
+    }
+
+    if let Some(path) = err.strip_prefix(&format!("{ERR_SOURCE_MISSING}: ")) {
+        return format!("путь не существует: {path}");
+    }
+
+    if let Some(path) = err.strip_prefix(&format!("{ERR_NO_FILE_NAME}: ")) {
+        return format!("у пути нет имени объекта: {path}");
+    }
+
+    err.to_string()
+}
+
 fn items_word(language: Language, count: usize) -> &'static str {
     match language {
         Language::En => {
@@ -257,6 +289,7 @@ impl Strings {
     }
 
     fn cleanup_error(&self, err: &str) -> String {
+        let err = localized_error(self.lang, err);
         match self.lang {
             Language::En => format!("Cleanup failed: {err}"),
             Language::Ru => format!("Ошибка уборки: {err}"),
@@ -264,9 +297,17 @@ impl Strings {
     }
 
     fn undo_error(&self, err: &str) -> String {
+        let err = localized_error(self.lang, err);
         match self.lang {
             Language::En => format!("Restore failed: {err}"),
             Language::Ru => format!("Ошибка восстановления: {err}"),
+        }
+    }
+
+    fn busy(&self) -> String {
+        match self.lang {
+            Language::En => "Another cleanup is already running. Try again in a moment.".into(),
+            Language::Ru => "Уборка уже выполняется. Попробуйте ещё раз через секунду.".into(),
         }
     }
 
@@ -300,6 +341,10 @@ pub fn run_settings_window(
     journal_path: PathBuf,
     desktop_dir: PathBuf,
 ) -> Result<(), eframe::Error> {
+    // Пока окно открыто, фоновый наблюдатель не должен сам запускать
+    // уборку: иначе файлы исчезают прямо во время настройки расписания.
+    let _presence = SettingsPresence::create(&settings_marker_path(&config_path)).ok();
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([420.0, 620.0])
@@ -386,18 +431,27 @@ impl SettingsApp {
             Timer::Daily(_) => 2,
         };
 
+        let language = config.resolved_language();
+        // Старые конфиги всегда содержали русские префиксы по умолчанию.
+        // Если пользователь их не менял, подставляем префиксы его языка.
+        let prefixes = if config.screenshot_prefixes == legacy_default_screenshot_prefixes() {
+            default_screenshot_prefixes(language)
+        } else {
+            config.screenshot_prefixes.clone()
+        };
+
         Self {
             config_path,
             journal_path,
             desktop_dir,
-            language: config.resolved_language(),
+            language,
             enabled: config.enabled,
             // Показываем реальное состояние системы, а не только запись в конфиге.
             launch_at_login: launch_agent_status().unwrap_or(config.launch_at_login),
             mode_index,
             formats_text,
             exceptions_text: config.exceptions.join("\n"),
-            prefixes_text: config.screenshot_prefixes.join("\n"),
+            prefixes_text: prefixes.join("\n"),
             timer_index,
             minutes_text,
             daily_text,
@@ -444,7 +498,7 @@ impl SettingsApp {
 
         let archive_text = self.archive_text.trim();
         let archive_dir = if archive_text.is_empty() {
-            default_archive_dir()
+            default_archive_dir_for(self.language)
         } else {
             PathBuf::from(expand_tilde(archive_text))
         };
@@ -520,6 +574,17 @@ impl SettingsApp {
 
     /// Мгновенно переключает язык интерфейса и сохраняет выбор в config.json.
     fn set_language(&mut self, language: Language) {
+        // Если префиксы скриншотов остались дефолтными для прежнего языка,
+        // переводим и их — иначе в английском интерфейсе висело бы
+        // «Снимок экрана», а в русском — «Screenshot».
+        let previous = self.language;
+        let previous_prefixes = default_screenshot_prefixes(previous).join("\n");
+        let mut translated_prefixes = false;
+        if self.prefixes_text.trim() == previous_prefixes {
+            self.prefixes_text = default_screenshot_prefixes(language).join("\n");
+            translated_prefixes = true;
+        }
+
         self.language = language;
         let t = strings(language);
 
@@ -530,6 +595,11 @@ impl SettingsApp {
             self.build_config().unwrap_or_default()
         };
         config.language = Some(language);
+        if translated_prefixes {
+            // Иначе на диск попали бы префиксы прежнего языка: config
+            // перечитывается заново, а UI-поле уже обновлено.
+            config.screenshot_prefixes = split_list(&self.prefixes_text);
+        }
 
         match config.save_to(&self.config_path) {
             Ok(()) => {
@@ -611,6 +681,10 @@ impl SettingsApp {
                 self.status = t.moved(count, &config.archive_dir);
                 self.status_is_error = false;
             }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                self.status = t.busy();
+                self.status_is_error = true;
+            }
             Err(err) => {
                 self.status = t.cleanup_error(&err.to_string());
                 self.status_is_error = true;
@@ -628,6 +702,10 @@ impl SettingsApp {
             Ok(count) => {
                 self.status = t.restored(count);
                 self.status_is_error = false;
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                self.status = t.busy();
+                self.status_is_error = true;
             }
             Err(err) => {
                 self.status = t.undo_error(&err.to_string());

@@ -13,6 +13,13 @@ const DOCUMENT_EXTENSIONS: &[&str] = &["pdf", "doc", "docx", "txt", "md", "xls",
 const ARCHIVE_EXTENSIONS: &[&str] = &["zip", "rar", "7z", "tar", "gz"];
 const CATEGORY_DIRS: &[&str] = &["Images", "Documents", "Archives", "Other"];
 
+/// Ошибка «источник не существует» (начало сообщения).
+pub const ERR_SOURCE_MISSING: &str = "path does not exist";
+/// Ошибка «у пути нет имени файла» (начало сообщения).
+pub const ERR_NO_FILE_NAME: &str = "path has no file name";
+/// Ошибка «папку нельзя переместить внутрь себя» (начало сообщения).
+pub const ERR_FOLDER_INTO_ITSELF: &str = "cannot move a folder into itself";
+
 /// Перемещает `src` в архив, согласно настройкам [`Config`].
 ///
 /// * [`SortMode::ByDate`] — в `<archive_dir>/YYYY-MM-DD/`;
@@ -25,14 +32,14 @@ pub fn move_to_archive(src: &Path, config: &Config) -> io::Result<PathBuf> {
     if !src.exists() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            format!("путь не существует: {}", src.display()),
+            format!("{ERR_SOURCE_MISSING}: {}", src.display()),
         ));
     }
 
     let file_name = src.file_name().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("путь не содержит имени объекта: {}", src.display()),
+            format!("{ERR_NO_FILE_NAME}: {}", src.display()),
         )
     })?;
 
@@ -53,7 +60,7 @@ pub fn move_to_archive(src: &Path, config: &Config) -> io::Result<PathBuf> {
             if dest_canon.starts_with(&src_canon) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("нельзя переместить папку внутрь самой себя: {}", src.display()),
+                    format!("{ERR_FOLDER_INTO_ITSELF}: {}", src.display()),
                 ));
             }
         }

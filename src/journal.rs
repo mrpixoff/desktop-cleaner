@@ -1,12 +1,13 @@
 //! Журнал перемещений и откат последней пачки очистки.
 
 use crate::archive::{move_path, unique_destination};
+use crate::lock::{operations_lock_path, FileLock};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Имя файла журнала по умолчанию.
 pub const JOURNAL_FILE: &str = "journal.json";
@@ -114,6 +115,16 @@ impl Journal {
 /// в архиве объекты пропускаются, ошибки отдельных переносов не прерывают
 /// восстановление остальных.
 pub fn undo_last_batch(journal_path: &Path) -> io::Result<usize> {
+    // Undo не должен пересекаться с уборкой: иначе можно вернуть файл,
+    // который в этот же момент снова переносится в архив, или перезаписать
+    // журнал чужой пачкой.
+    let Some(_lock) = FileLock::acquire(&operations_lock_path(journal_path), Duration::from_secs(5))? else {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "another cleanup or undo is already running",
+        ));
+    };
+
     let mut journal = Journal::load_from(journal_path)?;
     let Some(batch) = journal.batches.pop() else {
         return Ok(0);
@@ -160,7 +171,7 @@ fn restore_item(item: &MovedItem) -> io::Result<()> {
     let name = item.from.file_name().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("путь не содержит имени объекта: {}", item.from.display()),
+            format!("path has no file name: {}", item.from.display()),
         )
     })?;
 

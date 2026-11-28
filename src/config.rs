@@ -90,30 +90,95 @@ fn default_true() -> bool {
 
 impl Default for Config {
     fn default() -> Self {
+        Self::defaults_for(detect_system_language())
+    }
+}
+
+impl Config {
+    /// Настройки по умолчанию для выбранного языка интерфейса.
+    ///
+    /// Имена префиксов скриншотов и папки архива зависят от языка: иначе
+    /// пользователь с английским интерфейсом видел бы русские значения
+    /// (и наоборот).
+    pub fn defaults_for(language: Language) -> Self {
         Self {
             enabled: true,
             launch_at_login: true,
             language: None,
             mode: CleanMode::Nothing,
             exceptions: Vec::new(),
-            screenshot_prefixes: vec![
-                "Снимок экрана".to_string(),
-                "Screen Shot".to_string(),
-            ],
+            screenshot_prefixes: default_screenshot_prefixes(language),
             timer: Timer::Immediate,
-            archive_dir: default_archive_dir(),
+            archive_dir: default_archive_dir_for(language),
             auto_delete_days: None,
             sort_mode: SortMode::ByDate,
         }
     }
 }
 
-/// `~/Documents/Desktop_Archive` (с разумными запасными вариантами).
-pub fn default_archive_dir() -> PathBuf {
+/// Префиксы скриншотов по умолчанию для языка интерфейса.
+///
+/// В новых версиях macOS английские скриншоты называются `Screenshot …`,
+/// в старых — `Screen Shot …`, в русской локали — `Снимок экрана …`.
+pub fn default_screenshot_prefixes(language: Language) -> Vec<String> {
+    match language {
+        Language::En => vec!["Screenshot".to_string(), "Screen Shot".to_string()],
+        Language::Ru => vec!["Снимок экрана".to_string(), "Screen Shot".to_string()],
+    }
+}
+
+/// Старый набор префиксов по умолчанию (до разделения по языкам).
+///
+/// Нужен, чтобы аккуратно обновить настройки, которые пользователь ещё
+/// не менял вручную.
+pub fn legacy_default_screenshot_prefixes() -> Vec<String> {
+    vec!["Снимок экрана".to_string(), "Screen Shot".to_string()]
+}
+
+/// `~/Documents/Desktop_Archive` для английского интерфейса и
+/// `~/Documents/Архив рабочего стола` для русского.
+pub fn default_archive_dir_for(language: Language) -> PathBuf {
+    let name = match language {
+        Language::En => "Desktop_Archive",
+        Language::Ru => "Архив рабочего стола",
+    };
+
     dirs::document_dir()
         .or_else(|| dirs::home_dir().map(|home| home.join("Documents")))
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("Desktop_Archive")
+        .join(name)
+}
+
+/// `~/Documents/Desktop_Archive` (с разумными запасными вариантами).
+pub fn default_archive_dir() -> PathBuf {
+    default_archive_dir_for(detect_system_language())
+}
+
+/// Папка Рабочего стола с учётом iCloud Drive.
+///
+/// `dirs::desktop_dir()` всегда возвращает `$HOME/Desktop`. Если папка
+/// отсутствует (например, Desktop вынесен в iCloud), пробуем стандартный
+/// путь iCloud, а затем домашнюю папку.
+pub fn resolve_desktop_dir() -> Option<PathBuf> {
+    if let Some(desktop) = dirs::desktop_dir() {
+        if desktop.exists() {
+            return Some(desktop);
+        }
+    }
+
+    if let Some(home) = dirs::home_dir() {
+        let icloud = home
+            .join("Library")
+            .join("Mobile Documents")
+            .join("com~apple~CloudDocs")
+            .join("Desktop");
+        if icloud.is_dir() {
+            return Some(icloud);
+        }
+        return Some(home.join("Desktop")).filter(|path| path.exists());
+    }
+
+    None
 }
 
 /// Определяет язык системы macOS по `AppleLocale` / `LANG`.
@@ -175,9 +240,25 @@ impl Config {
     /// Загрузить настройки из произвольного пути (удобно для тестов).
     pub fn load_from(path: impl AsRef<Path>) -> io::Result<Self> {
         match fs::read_to_string(path) {
-            Ok(contents) => serde_json::from_str(&contents).map_err(invalid_data),
+            Ok(contents) => {
+                let mut config: Self = serde_json::from_str(&contents).map_err(invalid_data)?;
+                config.migrate_legacy_defaults();
+                Ok(config)
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(err) => Err(err),
+        }
+    }
+
+    /// Обновляет старые русские префиксы скриншотов на префиксы текущего языка.
+    ///
+    /// До версии с локализацией в `config.json` всегда записывались
+    /// `Снимок экрана` и `Screen Shot`. Если пользователь их не менял,
+    /// при английском интерфейсе новые скриншоты `Screenshot …` иначе
+    /// не попадали бы в автоочистку.
+    fn migrate_legacy_defaults(&mut self) {
+        if self.screenshot_prefixes == legacy_default_screenshot_prefixes() {
+            self.screenshot_prefixes = default_screenshot_prefixes(self.resolved_language());
         }
     }
 
@@ -224,7 +305,7 @@ pub const LAUNCH_AGENT_LABEL: &str = "com.local.desktopcleaner";
 /// Путь к LaunchAgent plist в домашней библиотеке пользователя.
 pub fn launch_agent_plist_path() -> io::Result<PathBuf> {
     let home = dirs::home_dir().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::NotFound, "нет домашней папки")
+        io::Error::new(io::ErrorKind::NotFound, "no home directory")
     })?;
     Ok(home
         .join("Library")
@@ -333,7 +414,7 @@ fn sync_launch_agent_at(
         return Ok(());
     }
 
-    Err(io::Error::other("не удалось включить LaunchAgent"))
+    Err(io::Error::other("could not enable LaunchAgent"))
 }
 
 fn launch_agent_plist(label: &str, program: &Path) -> String {
@@ -409,11 +490,11 @@ fn run_launchctl(args: &[&str]) -> Option<bool> {
 fn current_uid() -> io::Result<String> {
     let output = Command::new("id").arg("-u").output()?;
     if !output.status.success() {
-        return Err(io::Error::other("не удалось получить uid"));
+        return Err(io::Error::other("could not read uid"));
     }
     let uid = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if uid.is_empty() {
-        return Err(io::Error::other("пустой uid"));
+        return Err(io::Error::other("empty uid"));
     }
     Ok(uid)
 }
@@ -433,7 +514,7 @@ mod tests {
 
     #[test]
     fn defaults_have_expected_values() {
-        let config = Config::default();
+        let config = Config::defaults_for(Language::En);
 
         assert_eq!(config.mode, CleanMode::Nothing);
         assert_eq!(config.timer, Timer::Immediate);
@@ -443,11 +524,28 @@ mod tests {
         assert!(config.exceptions.is_empty());
         assert_eq!(
             config.screenshot_prefixes,
-            vec!["Снимок экрана".to_string(), "Screen Shot".to_string()]
+            vec!["Screenshot".to_string(), "Screen Shot".to_string()]
         );
         assert_eq!(
             config.archive_dir.file_name().and_then(|name| name.to_str()),
             Some("Desktop_Archive")
+        );
+    }
+
+    #[test]
+    fn defaults_are_localized_and_match_modern_macos_screenshots() {
+        let en = Config::defaults_for(Language::En);
+        assert!(en.screenshot_prefixes.iter().any(|p| p == "Screenshot"));
+        assert!(
+            !en.screenshot_prefixes.iter().any(|p| p.contains("Снимок")),
+            "в английских настройках не должно быть русских префиксов"
+        );
+
+        let ru = Config::defaults_for(Language::Ru);
+        assert!(ru.screenshot_prefixes.iter().any(|p| p == "Снимок экрана"));
+        assert_eq!(
+            ru.archive_dir.file_name().and_then(|name| name.to_str()),
+            Some("Архив рабочего стола")
         );
     }
 
@@ -496,6 +594,38 @@ mod tests {
         assert!(loaded.launch_at_login);
         assert_eq!(loaded.auto_delete_days, None);
         assert_eq!(loaded.language, None);
+    }
+
+    #[test]
+    fn legacy_russian_prefixes_are_migrated_for_english_config() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.json");
+
+        let mut config = Config::defaults_for(Language::En);
+        config.language = Some(Language::En);
+        config.screenshot_prefixes = legacy_default_screenshot_prefixes();
+        config.save_to(&path).expect("save");
+
+        let loaded = Config::load_from(&path).expect("load");
+        assert_eq!(
+            loaded.screenshot_prefixes,
+            default_screenshot_prefixes(Language::En)
+        );
+        assert!(loaded.screenshot_prefixes.iter().any(|p| p == "Screenshot"));
+    }
+
+    #[test]
+    fn custom_screenshot_prefixes_are_never_migrated() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.json");
+
+        let mut config = Config::defaults_for(Language::En);
+        config.language = Some(Language::En);
+        config.screenshot_prefixes = vec!["MyShot".to_string()];
+        config.save_to(&path).expect("save");
+
+        let loaded = Config::load_from(&path).expect("load");
+        assert_eq!(loaded.screenshot_prefixes, vec!["MyShot".to_string()]);
     }
 
     #[test]

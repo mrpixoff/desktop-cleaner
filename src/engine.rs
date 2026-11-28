@@ -4,6 +4,7 @@ use crate::archive::{cleanup_expired_archive, move_to_archive};
 use crate::classify::should_archive;
 use crate::config::{Config, Timer};
 use crate::journal::{Journal, MovedItem};
+use crate::lock::{operations_lock_path, settings_window_open, FileLock};
 use chrono::Local;
 use notify::{RecursiveMode, Watcher};
 use std::fs;
@@ -13,6 +14,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
+
+/// Ошибка «архив совпадает с Рабочим столом».
+pub const ERR_ARCHIVE_IS_DESKTOP: &str = "the archive folder must not be the Desktop";
+/// Сколько ждать освобождения лока уборки/Undo.
+const OPERATION_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Пауза тишины после последнего события в режиме `Immediate`.
 const DEBOUNCE: Duration = Duration::from_secs(3);
@@ -80,7 +86,10 @@ pub fn start_watcher(
 
     let mut last_archive_cleanup = Instant::now();
 
-    if config.enabled && matches!(&config.timer, Timer::Immediate) {
+    if config.enabled
+        && matches!(&config.timer, Timer::Immediate)
+        && !settings_window_open(&config_path)
+    {
         run_and_log(&desktop_dir, &config, &journal_path);
         cleanup_archive_if_due(&config, &mut last_archive_cleanup, true);
         drain_events(&receiver);
@@ -102,7 +111,7 @@ pub fn start_watcher(
 
         if woke_from_sleep {
             config = reload_config(&config_path, &config);
-            if config.enabled {
+            if config.enabled && !settings_window_open(&config_path) {
                 match config.timer.clone() {
                     Timer::Immediate => last_event = Some(Instant::now()),
                     Timer::Minutes(minutes) => {
@@ -162,7 +171,10 @@ pub fn start_watcher(
                     last_event = None;
                     config = reload_config(&config_path, &config);
 
-                    if config.enabled && matches!(&config.timer, Timer::Immediate) {
+                    if config.enabled
+                        && matches!(&config.timer, Timer::Immediate)
+                        && !settings_window_open(&config_path)
+                    {
                         run_and_log(&desktop_dir, &config, &journal_path);
                         cleanup_archive_if_due(&config, &mut last_archive_cleanup, true);
                     }
@@ -180,7 +192,7 @@ pub fn start_watcher(
                     config = reload_config(&config_path, &config);
 
                     if let Timer::Minutes(minutes) = &config.timer {
-                        if !config.enabled {
+                        if !config.enabled || settings_window_open(&config_path) {
                             continue;
                         }
                         let min_age = Duration::from_secs(minutes.saturating_mul(60));
@@ -203,7 +215,7 @@ pub fn start_watcher(
                     last_poll = Instant::now();
                     config = reload_config(&config_path, &config);
 
-                    if !config.enabled {
+                    if !config.enabled || settings_window_open(&config_path) {
                         continue;
                     }
 
@@ -233,10 +245,25 @@ fn run_cleanup_filtered(
     journal_path: &Path,
     min_age: Option<Duration>,
 ) -> io::Result<usize> {
+    // Окно настроек и фоновый наблюдатель — разные процессы. Без общего
+    // лока они могут одновременно перенести одни и те же файлы, потерять
+    // пачку в journal.json и сломать Undo. Ждём до 5 секунд: ручная уборка
+    // должна дождаться текущего прохода, а не молча вернуть «0».
+    let Some(_lock) = FileLock::acquire(
+        &operations_lock_path(journal_path),
+        OPERATION_LOCK_TIMEOUT,
+    )?
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "another cleanup or undo is already running",
+        ));
+    };
+
     if same_directory(desktop_dir, &config.archive_dir) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "папка архива не должна совпадать с Рабочим столом",
+            ERR_ARCHIVE_IS_DESKTOP,
         ));
     }
 
@@ -391,8 +418,12 @@ fn cleanup_archive_if_due(config: &Config, last_run: &mut Instant, force: bool) 
 }
 
 fn run_and_log(desktop_dir: &Path, config: &Config, journal_path: &Path) {
-    if let Err(err) = run_cleanup_once(desktop_dir, config, journal_path) {
-        eprintln!("desktop_cleaner: уборка не удалась: {err}");
+    match run_cleanup_once(desktop_dir, config, journal_path) {
+        Ok(_) => {}
+        // Другой процесс уже выполняет уборку/Undo — это не ошибка,
+        // следующий тик/событие попробует снова.
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+        Err(err) => eprintln!("desktop_cleaner: уборка не удалась: {err}"),
     }
 }
 
@@ -480,6 +511,44 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_cleanups_do_not_lose_journal_batches() {
+        use crate::journal::Journal;
+
+        let root = tempfile::tempdir().expect("temp dir");
+        let desktop = root.path().join("Desktop");
+        let archive = root.path().join("Archive");
+        let journal_path = root.path().join("journal.json");
+
+        for index in 0..40 {
+            write(&desktop.join(format!("file-{index}.txt")), "x");
+        }
+
+        let cfg = config(archive, CleanMode::Nothing);
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let desktop = desktop.clone();
+            let cfg = cfg.clone();
+            let journal_path = journal_path.clone();
+            handles.push(std::thread::spawn(move || {
+                run_cleanup_once(&desktop, &cfg, &journal_path)
+            }));
+        }
+
+        let total: usize = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("thread").expect("cleanup"))
+            .sum();
+        assert_eq!(total, 40, "все файлы должны быть перенесены ровно один раз");
+
+        let journal = Journal::load_from(&journal_path).expect("journal");
+        let recorded: usize = journal.batches.iter().map(|batch| batch.items.len()).sum();
+        assert_eq!(
+            recorded, 40,
+            "ни одна пачка не должна потеряться из-за гонки записи журнала"
+        );
+    }
+
+    #[test]
     fn cleanup_touches_only_top_level_entries() {
         let root = tempfile::tempdir().expect("temp dir");
         let desktop = root.path().join("Desktop");
@@ -532,6 +601,35 @@ mod tests {
 
         let journal = Journal::load_from(&journal_path).expect("journal");
         assert_eq!(journal.batches[0].items.len(), 2);
+    }
+
+    #[test]
+    fn english_screenshot_defaults_are_archived_but_other_files_are_not() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let desktop = root.path().join("Desktop");
+        let archive = root.path().join("Archive");
+        let journal_path = root.path().join("journal.json");
+
+        write(
+            &desktop.join("Screenshot 2026-11-28 at 14.01.10.png"),
+            "png",
+        );
+        write(&desktop.join("Notes.txt"), "note");
+
+        let cfg = Config {
+            mode: CleanMode::OnlyScreenshots,
+            archive_dir: archive.clone(),
+            sort_mode: SortMode::ByCategory,
+            ..Config::defaults_for(crate::config::Language::En)
+        };
+        let count = run_cleanup_once(&desktop, &cfg, &journal_path).expect("cleanup");
+
+        assert_eq!(count, 1, "английский скриншот должен распознаваться");
+        assert!(archive
+            .join("Images")
+            .join("Screenshot 2026-11-28 at 14.01.10.png")
+            .exists());
+        assert!(desktop.join("Notes.txt").exists());
     }
 
     #[test]

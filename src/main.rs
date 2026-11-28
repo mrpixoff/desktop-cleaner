@@ -21,16 +21,16 @@ fn main() {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = dirs::config_dir()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "нет папки настроек"))?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no config directory"))?
         .join("DesktopCleaner");
     fs::create_dir_all(&data_dir)?;
 
     let config_path = data_dir.join("config.json");
     let journal_path = data_dir.join("journal.json");
     let pid_path = data_dir.join("app.pid");
-    let desktop_dir = dirs::desktop_dir()
+    let desktop_dir = desktop_cleaner::config::resolve_desktop_dir()
         .or_else(dirs::home_dir)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "нет домашней папки"))?;
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no home directory"))?;
 
     // Дочерний процесс: только окно настроек, без менюбара.
     let args: Vec<String> = std::env::args().skip(1).collect();

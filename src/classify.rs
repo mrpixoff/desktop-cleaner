@@ -209,6 +209,24 @@ mod tests {
     }
 
     #[test]
+    fn english_defaults_match_modern_and_legacy_screenshot_names() {
+        let cfg = Config {
+            mode: CleanMode::OnlyScreenshots,
+            ..Config::defaults_for(crate::config::Language::En)
+        };
+
+        assert!(should_archive(
+            Path::new("Screenshot 2026-11-28 at 14.01.10.png"),
+            &cfg
+        ));
+        assert!(should_archive(Path::new("Screen Shot 2026-11-28.png"), &cfg));
+        assert!(!should_archive(
+            Path::new("Снимок экрана 2026-11-28.png"),
+            &cfg
+        ));
+    }
+
+    #[test]
     fn nfd_screenshot_name_matches_nfc_prefix() {
         // macOS хранит имя в NFD. Строка из задачи содержит U+0306 после «Снимок»;
         // сравниваем нормализованные формы и имени, и префикса.
