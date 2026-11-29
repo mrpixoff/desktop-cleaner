@@ -1,17 +1,24 @@
 <p align="center">
-  <img src="icon.png" width="128" height="128" alt="Desktop Cleaner icon">
+  <a href="#english">English</a>
+  &nbsp;·&nbsp;
+  <a href="#русский">Русский</a>
 </p>
 
-<h1 align="center">Desktop Cleaner</h1>
+<a name="english"></a>
+
+<p align="center">
+  <img src="banner.png" alt="Desktop Cleaner — Quiet desktop cleanup" width="100%">
+</p>
 
 <p align="center">
   Lightweight, native macOS menu bar utility written in Rust that keeps your Desktop clean automatically without draining RAM or battery.
 </p>
 
 <p align="center">
-  <img src="screenshot-en.png" width="360" alt="Desktop Cleaner Settings — English">
-  &nbsp;&nbsp;
-  <img src="screenshot-ru.png" width="360" alt="Desktop Cleaner Settings — Russian">
+  <a href="https://github.com/mrpixoff/desktop-cleaner/releases/latest"><img src="https://img.shields.io/github/v/release/mrpixoff/desktop-cleaner?style=flat-square&color=B6F05A&label=release" alt="Latest release"></a>
+  <img src="https://img.shields.io/badge/macOS-11%2B-1F2126?style=flat-square&logo=apple&logoColor=white" alt="macOS 11+">
+  <img src="https://img.shields.io/badge/Rust-native-1F2126?style=flat-square&logo=rust&logoColor=B6F05A" alt="Native Rust">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-1F2126?style=flat-square" alt="MIT license"></a>
 </p>
 
 ## Why Desktop Cleaner?
@@ -26,9 +33,9 @@ Most file organizers are heavy Electron apps that sit in your Dock and eat memor
 - **Safe archiving & one-click Undo:** Files are moved into organized date or category folders (`Images`, `Documents`, `Archives`, `Other`) instead of being deleted. Restore the last batch with one click—existing files are never overwritten.
 - **Auto-expiring quarantine:** Optionally move archived files older than 3, 5, 7, or 30 days to the macOS Trash automatically.
 - **Archive protection:** The archive folder cannot be the Desktop or be moved into itself, preventing recursive archive loops.
-- **Stability hardening:** Config and journal writes are atomic, incomplete browser downloads are ignored, and cross-device moves are verified before removing the source.
+- **Stability hardening:** Config and journal writes are atomic, cleanup and Undo are serialized across processes, incomplete browser downloads are ignored, and cross-device moves are verified before removing the source.
 - **Finder grid alignment:** After moving files, Desktop Cleaner asks Finder to clean up Desktop icons so no awkward gaps remain.
-- **English and Russian UI:** The interface switches between English and Russian and detects the system language on first launch.
+- **English and Russian UI:** The interface switches between English and Russian, detects the system language on first launch, and migrates untouched legacy screenshot prefixes when you change languages.
 
 ## Installation
 
@@ -65,6 +72,16 @@ MIT
 
 ---
 
+<a name="русский"></a>
+
+<p align="center">
+  <img src="banner-ru.png" alt="Desktop Cleaner — Тихая уборка рабочего стола" width="100%">
+</p>
+
+<p align="center">
+  Лёгкая нативная утилита для macOS на Rust, которая автоматически поддерживает порядок на Рабочем столе, не нагружая память и батарею.
+</p>
+
 ## Почему Desktop Cleaner?
 
 Большинство «очистителей рабочего стола» — тяжёлые Electron-приложения, которые висят в Dock и съедают сотни мегабайт памяти. Desktop Cleaner — нативное Rust-приложение (`egui` + `FSEvents`), которое остаётся лёгким и незаметным.
@@ -77,9 +94,9 @@ MIT
 - **Безопасный архив и Undo в один клик:** файлы переносятся в архив по дате или категориям (`Images`, `Documents`, `Archives`, `Other`), а не удаляются. Последнюю пачку можно вернуть одним кликом — существующие файлы никогда не перезаписываются.
 - **Автокарантин по сроку:** при желании файлы старше 3, 5, 7 или 30 дней можно автоматически отправлять в Корзину macOS.
 - **Защита архива:** папка архива не может совпадать с Рабочим столом или перемещаться сама в себя — это исключает зацикливание.
-- **Повышенная стабильность:** конфиг и журнал записываются атомарно, недокачанные файлы браузеров игнорируются, а перенос между дисками проверяется перед удалением исходника.
+- **Повышенная стабильность:** конфиг и журнал записываются атомарно, уборка и Undo сериализуются между процессами, недокачанные файлы браузеров игнорируются, а перенос между дисками проверяется перед удалением исходника.
 - **Выравнивание иконок Finder:** после переноса файлов Desktop Cleaner просит Finder выровнять иконки, чтобы на Рабочем столе не оставалось пустых «дыр».
-- **Интерфейс на английском и русском:** язык переключается в настройках, а при первом запуске определяется по системе.
+- **Интерфейс на английском и русском:** язык переключается в настройках и определяется по системе при первом запуске, а неизменённые старые префиксы скриншотов автоматически мигрируют при смене языка.
 
 ## Установка
 
