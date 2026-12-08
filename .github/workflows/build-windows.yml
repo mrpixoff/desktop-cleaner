@@ -124,6 +124,7 @@ jobs:
             -out "dist\DesktopCleaner-Windows-x64.msi" `
             "msbuild\DesktopCleaner.wixobj"
           if ($LASTEXITCODE -ne 0) { throw "light failed" }
+          Remove-Item dist\*.wixpdb -ErrorAction SilentlyContinue
 
       - name: Screenshot settings window (test mode)
         continue-on-error: true
@@ -131,16 +132,65 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path screenshots | Out-Null
           $proc = Start-Process -FilePath "dist\desktop_cleaner.exe" -ArgumentList "--test-mode" -PassThru
+
+          Add-Type @"
+          using System;
+          using System.Runtime.InteropServices;
+          public class WinCap {
+            [StructLayout(LayoutKind.Sequential)]
+            public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+            [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdc, uint flags);
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+            [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int cmd);
+          }
+          "@
+
           try {
-            Start-Sleep -Seconds 5
-            Add-Type -AssemblyName System.Windows.Forms
+            $hwnd = [IntPtr]::Zero
+            for ($i = 0; $i -lt 30; $i++) {
+              Start-Sleep -Milliseconds 500
+              $proc.Refresh()
+              if ($proc.HasExited) { break }
+              if ($proc.MainWindowHandle -ne [IntPtr]::Zero) {
+                $hwnd = $proc.MainWindowHandle
+                break
+              }
+            }
+
+            if ($hwnd -eq [IntPtr]::Zero) {
+              $log = Join-Path $env:APPDATA "DesktopCleaner\test-mode.log"
+              if (Test-Path $log) { Get-Content $log }
+              throw "settings window did not appear"
+            }
+
+            # Даём egui отрисовать первый кадр.
+            Start-Sleep -Seconds 2
+            [WinCap]::ShowWindow($hwnd, 9) | Out-Null
+            $foregrounded = [WinCap]::SetForegroundWindow($hwnd)
+            Start-Sleep -Seconds 1
+
+            $rect = New-Object WinCap+RECT
+            [WinCap]::GetWindowRect($hwnd, [ref]$rect) | Out-Null
+            $width = $rect.Right - $rect.Left
+            $height = $rect.Bottom - $rect.Top
+
             Add-Type -AssemblyName System.Drawing
-            $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-            $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+            $bitmap = New-Object System.Drawing.Bitmap $width, $height
             $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-            $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
-            $bitmap.Save("$PWD\screenshots\windows-settings.png", [System.Drawing.Imaging.ImageFormat]::Png)
+
+            if ($foregrounded) {
+              # Окно на переднем плане — снимаем реальный GPU-кадр.
+              $graphics.CopyFromScreen($rect.Left, $rect.Top, 0, 0, (New-Object System.Drawing.Size $width, $height))
+            } else {
+              # Иначе просим окно отрисоваться в память.
+              $hdc = $graphics.GetHdc()
+              [WinCap]::PrintWindow($hwnd, $hdc, 2) | Out-Null
+              $graphics.ReleaseHdc($hdc)
+            }
+
             $graphics.Dispose()
+            $bitmap.Save("$PWD\screenshots\windows-settings.png", [System.Drawing.Imaging.ImageFormat]::Png)
             $bitmap.Dispose()
           } finally {
             if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }

@@ -42,10 +42,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         // Режим для CI: показываем окно несколько секунд и выходим сами,
         // чтобы сборка могла снять скриншот и не оставить висящий процесс.
         if test_mode {
+            let log_path = data_dir.join("test-mode.log");
+            let _ = fs::write(&log_path, "settings window starting\n");
             std::thread::spawn(|| {
-                std::thread::sleep(Duration::from_secs(12));
+                std::thread::sleep(Duration::from_secs(20));
                 std::process::exit(0);
             });
+
+            let result = ui::run_settings_window(config_path, journal_path, tracked_dirs);
+            let message = match &result {
+                Ok(()) => "settings window closed normally\n".to_string(),
+                Err(err) => format!("settings window error: {err}\n"),
+            };
+            let _ = fs::write(&log_path, message);
+            result?;
+            return Ok(());
         }
 
         ui::run_settings_window(config_path, journal_path, tracked_dirs)?;
