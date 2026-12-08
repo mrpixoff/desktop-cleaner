@@ -63,6 +63,12 @@ pub fn pictures_dir() -> Option<PathBuf> {
 /// На macOS это no-op (у приложения есть только менюбар), на Windows —
 /// нативный Toast Notification.
 pub fn notify(title: &str, body: &str) {
+    // В тестах не трогаем системные уведомления: WinRT/тосты в headless CI
+    // могут уронить процесс и утащить за собой остальные тесты.
+    if cfg!(test) {
+        return;
+    }
+
     imp::notify(title, body)
 }
 

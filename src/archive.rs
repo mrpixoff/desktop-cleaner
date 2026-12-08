@@ -490,7 +490,11 @@ mod tests {
 
         let old_time = SystemTime::now() - Duration::from_secs(10 * 86_400);
         for path in [&old_dated, &old_only_day, &old_image, &old_root] {
-            fs::File::open(path)
+            // На Windows запись времени изменения требует прав на запись,
+            // поэтому открываем файл не только на чтение.
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
                 .unwrap()
                 .set_modified(old_time)
                 .expect("set mtime");

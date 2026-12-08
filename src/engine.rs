@@ -480,19 +480,27 @@ fn reload_config(config_path: &Path, fallback: &Config) -> Config {
 /// `None`, и такой файл не трогаем.
 fn file_age(entry: &fs::DirEntry) -> Option<Duration> {
     let metadata = entry.metadata().ok()?;
-    let mut newest: Option<SystemTime> = None;
 
-    for candidate in [metadata.modified().ok(), metadata.created().ok()] {
-        let Some(time) = candidate else {
-            continue;
-        };
-        newest = Some(match newest {
-            Some(current) if current >= time => current,
-            _ => time,
-        });
-    }
+    // На Windows время создания не меняется при правке файла и часто равно
+    // моменту скачивания/копирования, поэтому возраст считаем по modified.
+    #[cfg(target_os = "windows")]
+    let newest = metadata.modified().ok()?;
 
-    let newest = newest?;
+    #[cfg(not(target_os = "windows"))]
+    let newest = {
+        let mut newest: Option<SystemTime> = None;
+        for candidate in [metadata.modified().ok(), metadata.created().ok()] {
+            let Some(time) = candidate else {
+                continue;
+            };
+            newest = Some(match newest {
+                Some(current) if current >= time => current,
+                _ => time,
+            });
+        }
+        newest?
+    };
+
     SystemTime::now().duration_since(newest).ok()
 }
 

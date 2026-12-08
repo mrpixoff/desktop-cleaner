@@ -153,7 +153,12 @@ mod tests {
         }
         std::fs::create_dir(&folder).expect("create dir");
 
-        let cfg = config(CleanMode::OnlyScreenshots);
+        // Не зависим от системной локали: явно проверяем оба префикса.
+        let cfg = Config {
+            mode: CleanMode::OnlyScreenshots,
+            screenshot_prefixes: vec!["Снимок экрана".into(), "Screen Shot".into()],
+            ..Config::default()
+        };
         assert!(should_archive(&screenshot, &cfg));
         assert!(should_archive(&screen_shot, &cfg));
         assert!(!should_archive(&presentation, &cfg));
