@@ -6,7 +6,6 @@ use desktop_cleaner::ui;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -134,27 +133,11 @@ fn another_instance_running(pid_path: &Path) -> bool {
 }
 
 fn process_alive(pid: u32) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+    desktop_cleaner::platform::process_alive(pid)
 }
 
 fn process_is_desktop_cleaner(pid: u32) -> bool {
-    let output = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "comm="])
-        .output();
-
-    match output {
-        Ok(output) if output.status.success() => {
-            let comm = String::from_utf8_lossy(&output.stdout);
-            let comm = comm.trim();
-            comm.contains("desktop_cleaner") || comm.contains("Desktop Cleaner")
-        }
-        // Если `ps` недоступен, лучше перестраховаться и не запускать второй watcher.
-        _ => true,
-    }
+    desktop_cleaner::platform::process_is_desktop_cleaner(pid)
 }
 
 /// Удаляет PID-файл при выходе основного процесса.

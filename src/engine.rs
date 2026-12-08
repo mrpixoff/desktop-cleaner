@@ -315,28 +315,13 @@ fn run_cleanup_filtered(
     save_moved(&mut journal, moved, journal_path)?;
 
     // Finder иногда оставляет пустые «дыры» на месте убранных файлов.
-    // Просим его выровнять значки, но только для настоящего Рабочего стола,
-    // чтобы не трогать Finder во время тестов с временными папками.
-    #[cfg(target_os = "macos")]
-    if count > 0 && is_real_desktop(desktop_dir) {
-        let _ = std::process::Command::new("osascript")
-            .args([
-                "-e",
-                "tell application \"Finder\" to clean up window of desktop",
-            ])
-            .spawn();
+    // Просим платформенный слой выровнять значки; macOS сам решает,
+    // трогать ли Finder (временные папки в тестах не затрагиваются).
+    if count > 0 {
+        crate::platform::tidy_desktop_icons(desktop_dir);
     }
 
     Ok(count)
-}
-
-#[cfg(target_os = "macos")]
-fn is_real_desktop(desktop_dir: &Path) -> bool {
-    let Some(real_desktop) = dirs::desktop_dir() else {
-        return false;
-    };
-
-    same_directory(&real_desktop, desktop_dir)
 }
 
 fn same_directory(a: &Path, b: &Path) -> bool {

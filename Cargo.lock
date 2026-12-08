@@ -644,6 +644,7 @@ dependencies = [
  "trash",
  "tray-icon",
  "unicode-normalization",
+ "windows",
  "winit",
 ]
 

@@ -16,5 +16,30 @@ tray-icon = "0.19"
 winit = "0.30"
 rfd = "0.15"
 
+# macOS-специфичные зависимости.
+#
+# Системная интеграция macOS (LaunchAgent, Finder, iCloud Desktop) построена
+# на стандартных утилитах (`launchctl`, `osascript`, `open`), поэтому
+# дополнительных крейтов не требует.
+[target.'cfg(target_os = "macos")'.dependencies]
+
+# Windows-специфичные зависимости.
+#
+# Официальный крейт `windows` даёт прямой доступ к Win32 API: известные папки
+# (SHGetKnownFolderPath), реестр автозапуска, Toast-уведомления, Проводник,
+# системный трей (Shell_NotifyIconW) и окна.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_UI_Notifications",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 [dev-dependencies]
 tempfile = "3"

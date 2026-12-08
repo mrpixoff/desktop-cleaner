@@ -727,7 +727,7 @@ impl SettingsApp {
             return;
         }
 
-        match std::process::Command::new("open").arg(&archive_dir).spawn() {
+        match crate::platform::open_path(&archive_dir) {
             Ok(_) => {
                 self.status = t.archive_opened(&archive_dir);
                 self.status_is_error = false;

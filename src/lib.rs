@@ -6,4 +6,5 @@ pub mod config;
 pub mod engine;
 pub mod journal;
 pub mod lock;
+pub mod platform;
 pub mod ui;
