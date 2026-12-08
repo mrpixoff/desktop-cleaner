@@ -1,5 +1,8 @@
-//! Точка входа: менюбар macOS + фоновый наблюдатель, а окно настроек
+//! Точка входа: менюбар/трей + фоновый наблюдатель, а окно настроек
 //! запускается отдельным процессом (`--settings`), чтобы не держать память.
+
+// В релизной сборке Windows не показываем консольное окно.
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use desktop_cleaner::engine::start_watcher;
 use desktop_cleaner::ui;
@@ -27,14 +30,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config_path = data_dir.join("config.json");
     let journal_path = data_dir.join("journal.json");
     let pid_path = data_dir.join("app.pid");
-    let desktop_dir = desktop_cleaner::config::resolve_desktop_dir()
-        .or_else(dirs::home_dir)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no home directory"))?;
 
     // Дочерний процесс: только окно настроек, без менюбара.
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--settings") {
-        ui::run_settings_window(config_path, journal_path, desktop_dir)?;
+        let tracked_dirs = desktop_cleaner::config::Config::load_from(&config_path)
+            .unwrap_or_default()
+            .effective_tracked_folders();
+        ui::run_settings_window(config_path, journal_path, tracked_dirs)?;
         return Ok(());
     }
     let background = args.iter().any(|arg| arg == "--background");
@@ -59,7 +62,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         // Первый запуск: ставим агент, если так настроено по умолчанию.
         if startup_config.launch_at_login {
             if let Err(err) = desktop_cleaner::config::sync_launch_agent(true) {
-                eprintln!("desktop_cleaner: не удалось установить LaunchAgent: {err}");
+                eprintln!("desktop_cleaner: не удалось включить автозапуск: {err}");
             }
         }
     } else if let Some(actual) = desktop_cleaner::config::launch_agent_status() {
@@ -80,15 +83,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let tracked_dirs = startup_config.effective_tracked_folders();
+    if tracked_dirs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no desktop directory",
+        )
+        .into());
+    }
+
     let stop_signal = Arc::new(AtomicBool::new(false));
     spawn_watcher_when_ready(
         config_path.clone(),
         journal_path.clone(),
-        desktop_dir.clone(),
+        tracked_dirs.clone(),
         stop_signal.clone(),
     );
 
-    ui::run_tray(config_path, journal_path, desktop_dir, stop_signal.clone())?;
+    ui::run_tray(config_path, journal_path, stop_signal.clone())?;
     stop_signal.store(true, Ordering::Relaxed);
 
     Ok(())
@@ -99,7 +111,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 fn spawn_watcher_when_ready(
     config_path: PathBuf,
     journal_path: PathBuf,
-    desktop_dir: PathBuf,
+    tracked_dirs: Vec<PathBuf>,
     stop_signal: Arc<AtomicBool>,
 ) {
     thread::spawn(move || {
@@ -110,7 +122,7 @@ fn spawn_watcher_when_ready(
             thread::sleep(Duration::from_millis(200));
         }
 
-        start_watcher(desktop_dir, config_path, journal_path, stop_signal);
+        start_watcher(tracked_dirs, config_path, journal_path, stop_signal);
     });
 }
 

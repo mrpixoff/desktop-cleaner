@@ -6,7 +6,7 @@ use crate::config::{
     legacy_default_screenshot_prefixes, sync_launch_agent, CleanMode, Config, Language, SortMode,
     Timer,
 };
-use crate::engine::{run_cleanup_once, ERR_ARCHIVE_IS_DESKTOP};
+use crate::engine::{run_cleanup_many, ERR_ARCHIVE_IS_DESKTOP};
 use crate::journal::undo_last_batch;
 use crate::lock::{settings_marker_path, SettingsPresence};
 use eframe::egui::{
@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tray_icon::menu::{
-    CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem,
+    CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
 };
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 use winit::application::ApplicationHandler;
@@ -52,6 +52,14 @@ struct Strings {
     section_exceptions: &'static str,
     section_schedule: &'static str,
     section_archive: &'static str,
+    section_folders: &'static str,
+    folders_hint: &'static str,
+    add_folder: &'static str,
+    remove_folder: &'static str,
+    preset: &'static str,
+    preset_everything: &'static str,
+    preset_screenshots: &'static str,
+    preset_folders: &'static str,
     formats_label: &'static str,
     formats_hint: &'static str,
     exceptions_label: &'static str,
@@ -110,6 +118,14 @@ const EN: Strings = Strings {
     section_exceptions: "EXCEPTIONS AND SCREENSHOTS",
     section_schedule: "SCHEDULE",
     section_archive: "ARCHIVE AND HISTORY",
+    section_folders: "TRACKED FOLDERS",
+    folders_hint: "Folders cleaned by the rules above.",
+    add_folder: "Add folder…",
+    remove_folder: "Remove",
+    preset: "Preset",
+    preset_everything: "Everything",
+    preset_screenshots: "Screenshots only",
+    preset_folders: "Folders only",
     formats_label: "Comma-separated formats",
     formats_hint: "pdf, png, docx",
     exceptions_label: "Exceptions, one per line",
@@ -129,7 +145,7 @@ const EN: Strings = Strings {
     sort_hint: "Off — by date. History keeps the last 50 cleanups.",
     auto_delete: "Auto-delete from archive (to Trash)",
     retention_label: "Archive retention",
-    retention_hint: "Old items are moved to the macOS Trash.",
+    retention_hint: "Old items are moved to the system Trash.",
     days_suffix: "d.",
     pause: "Pause",
     enable_auto: "Enable auto-cleanup",
@@ -168,6 +184,14 @@ const RU: Strings = Strings {
     section_exceptions: "ИСКЛЮЧЕНИЯ И СКРИНШОТЫ",
     section_schedule: "РАСПИСАНИЕ",
     section_archive: "АРХИВ И ИСТОРИЯ",
+    section_folders: "ОТСЛЕЖИВАЕМЫЕ ПАПКИ",
+    folders_hint: "Папки, которые очищаются по правилам выше.",
+    add_folder: "Добавить папку…",
+    remove_folder: "Удалить",
+    preset: "Пресет",
+    preset_everything: "Всё",
+    preset_screenshots: "Только скриншоты",
+    preset_folders: "Только папки",
     formats_label: "Форматы через запятую",
     formats_hint: "pdf, png, docx",
     exceptions_label: "Исключения, по одному в строке",
@@ -187,7 +211,7 @@ const RU: Strings = Strings {
     sort_hint: "Выкл. — по дате. История хранит последние 50 уборок.",
     auto_delete: "Автоудаление из архива (в Корзину)",
     retention_label: "Срок хранения в архиве",
-    retention_hint: "Старые объекты уходят в Корзину macOS.",
+    retention_hint: "Старые объекты уходят в системную Корзину.",
     days_suffix: "дн.",
     pause: "Пауза",
     enable_auto: "Включить автоочистку",
@@ -339,7 +363,7 @@ impl Strings {
 pub fn run_settings_window(
     config_path: PathBuf,
     journal_path: PathBuf,
-    desktop_dir: PathBuf,
+    tracked_dirs: Vec<PathBuf>,
 ) -> Result<(), eframe::Error> {
     // Пока окно открыто, фоновый наблюдатель не должен сам запускать
     // уборку: иначе файлы исчезают прямо во время настройки расписания.
@@ -361,7 +385,7 @@ pub fn run_settings_window(
                 cc,
                 config_path,
                 journal_path,
-                desktop_dir,
+                tracked_dirs,
             )))
         }),
     )
@@ -377,7 +401,7 @@ pub fn spawn_settings_window() -> std::io::Result<()> {
 struct SettingsApp {
     config_path: PathBuf,
     journal_path: PathBuf,
-    desktop_dir: PathBuf,
+    tracked_dirs: Vec<PathBuf>,
     language: Language,
     enabled: bool,
     launch_at_login: bool,
@@ -401,7 +425,7 @@ impl SettingsApp {
         cc: &eframe::CreationContext<'_>,
         config_path: PathBuf,
         journal_path: PathBuf,
-        desktop_dir: PathBuf,
+        tracked_dirs: Vec<PathBuf>,
     ) -> Self {
         configure_style(&cc.egui_ctx);
         let config = Config::load_from(&config_path).unwrap_or_default();
@@ -443,7 +467,7 @@ impl SettingsApp {
         Self {
             config_path,
             journal_path,
-            desktop_dir,
+            tracked_dirs,
             language,
             enabled: config.enabled,
             // Показываем реальное состояние системы, а не только запись в конфиге.
@@ -506,6 +530,7 @@ impl SettingsApp {
         Ok(Config {
             enabled: self.enabled,
             launch_at_login: self.launch_at_login,
+            tracked_folders: self.tracked_dirs.clone(),
             language: Some(self.language),
             mode,
             exceptions: split_list(&self.exceptions_text),
@@ -672,7 +697,7 @@ impl SettingsApp {
             return;
         }
 
-        match run_cleanup_once(&self.desktop_dir, &config, &self.journal_path) {
+        match run_cleanup_many(&self.tracked_dirs, &config, &self.journal_path) {
             Ok(0) => {
                 self.status = t.status_nothing.into();
                 self.status_is_error = false;
@@ -879,6 +904,54 @@ impl eframe::App for SettingsApp {
                     .max_height(scroll_height)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        card(ui, t.section_folders, |ui| {
+                            ui.label(RichText::new(t.folders_hint).size(10.0).color(MUTED));
+                            ui.add_space(4.0);
+
+                            let mut remove: Option<usize> = None;
+                            for (index, dir) in self.tracked_dirs.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(dir.display().to_string())
+                                            .size(11.0)
+                                            .color(TEXT),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("×")
+                                                            .size(14.0)
+                                                            .color(MUTED),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_text(t.remove_folder)
+                                                .clicked()
+                                            {
+                                                remove = Some(index);
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+
+                            if let Some(index) = remove {
+                                self.tracked_dirs.remove(index);
+                            }
+
+                            ui.add_space(4.0);
+                            if ui.add(secondary_button(t.add_folder)).clicked() {
+                                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                    if !self.tracked_dirs.iter().any(|existing| existing == &dir) {
+                                        self.tracked_dirs.push(dir);
+                                    }
+                                }
+                            }
+                        });
+
                         card(ui, t.section_clean, |ui| {
                             for (index, label) in t.modes.iter().enumerate() {
                                 choice_row(ui, &mut self.mode_index, index, label);
@@ -1354,7 +1427,6 @@ enum TrayUserEvent {
 struct TrayApp {
     config_path: PathBuf,
     journal_path: PathBuf,
-    desktop_dir: PathBuf,
     stop_signal: Arc<AtomicBool>,
     tray: Option<TrayIcon>,
     enabled_item: Option<MenuItem>,
@@ -1363,6 +1435,7 @@ struct TrayApp {
     cleanup_item: Option<MenuItem>,
     undo_item: Option<MenuItem>,
     quit_item: Option<MenuItem>,
+    preset_items: Vec<(MenuId, CleanMode, CheckMenuItem)>,
     enabled_id: Option<MenuId>,
     launch_id: Option<MenuId>,
     settings_id: Option<MenuId>,
@@ -1378,7 +1451,6 @@ struct TrayApp {
 pub fn run_tray(
     config_path: PathBuf,
     journal_path: PathBuf,
-    desktop_dir: PathBuf,
     stop_signal: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn Error>> {
     let event_loop = EventLoop::<TrayUserEvent>::with_user_event().build()?;
@@ -1390,7 +1462,6 @@ pub fn run_tray(
     let mut app = TrayApp {
         config_path,
         journal_path,
-        desktop_dir,
         stop_signal,
         tray: None,
         enabled_item: None,
@@ -1399,6 +1470,7 @@ pub fn run_tray(
         cleanup_item: None,
         undo_item: None,
         quit_item: None,
+        preset_items: Vec::new(),
         enabled_id: None,
         launch_id: None,
         settings_id: None,
@@ -1431,6 +1503,7 @@ impl TrayApp {
                 self.cleanup_item = Some(handles.cleanup_item);
                 self.undo_item = Some(handles.undo_item);
                 self.quit_item = Some(handles.quit_item);
+                self.preset_items = handles.presets;
                 self.settings_id = Some(handles.settings_id);
                 self.cleanup_id = Some(handles.cleanup_id);
                 self.undo_id = Some(handles.undo_id);
@@ -1481,6 +1554,34 @@ impl TrayApp {
 
         self.sync_launch_check();
         self.last_launch_sync = Instant::now();
+    }
+
+    /// Применяет выбранный в трее пресет: пишет режим в config.json.
+    fn apply_preset(&mut self, mode: CleanMode) {
+        if !self.config_path.exists() {
+            if let Err(err) = spawn_settings_window() {
+                eprintln!("desktop_cleaner: не удалось открыть настройки: {err}");
+            }
+            return;
+        }
+
+        let mut config = match Config::load_from(&self.config_path) {
+            Ok(config) => config,
+            Err(err) => {
+                eprintln!("desktop_cleaner: не удалось прочитать настройки: {err}");
+                return;
+            }
+        };
+
+        config.mode = mode.clone();
+        if let Err(err) = config.save_to(&self.config_path) {
+            eprintln!("desktop_cleaner: не удалось сохранить пресет: {err}");
+            return;
+        }
+
+        for (_, item_mode, item) in &self.preset_items {
+            item.set_checked(item_mode == &mode);
+        }
     }
 
     /// Приводит галочку в меню к реальному состоянию launchd.
@@ -1548,6 +1649,13 @@ impl TrayApp {
             self.toggle_enabled();
         } else if self.launch_id.as_ref() == Some(id) {
             self.toggle_launch_at_login();
+        } else if let Some(mode) = self
+            .preset_items
+            .iter()
+            .find(|(preset_id, _, _)| preset_id == id)
+            .map(|(_, mode, _)| mode.clone())
+        {
+            self.apply_preset(mode);
         } else if self.settings_id.as_ref() == Some(id) {
             if let Err(err) = spawn_settings_window() {
                 eprintln!("desktop_cleaner: не удалось открыть настройки: {err}");
@@ -1555,10 +1663,10 @@ impl TrayApp {
         } else if self.cleanup_id.as_ref() == Some(id) {
             let config_path = self.config_path.clone();
             let journal_path = self.journal_path.clone();
-            let desktop_dir = self.desktop_dir.clone();
             std::thread::spawn(move || {
                 let config = Config::load_from(&config_path).unwrap_or_default();
-                match run_cleanup_once(&desktop_dir, &config, &journal_path) {
+                let tracked_dirs = config.effective_tracked_folders();
+                match run_cleanup_many(&tracked_dirs, &config, &journal_path) {
                     Ok(count) => eprintln!("desktop_cleaner: убрано объектов: {count}"),
                     Err(err) => eprintln!("desktop_cleaner: ошибка уборки: {err}"),
                 }
@@ -1659,6 +1767,7 @@ struct TrayHandles {
     cleanup_id: MenuId,
     undo_id: MenuId,
     quit_id: MenuId,
+    presets: Vec<(MenuId, CleanMode, CheckMenuItem)>,
 }
 
 fn set_item_text(item: &Option<MenuItem>, text: &str) {
@@ -1684,8 +1793,32 @@ fn build_tray(config: &Config) -> Result<TrayHandles, Box<dyn Error>> {
     let undo = MenuItem::new(t.undo, true, None);
     let quit = MenuItem::new(t.quit, true, None);
 
+    let preset_menu = Submenu::new(t.preset, true);
+    let preset_everything = CheckMenuItem::new(
+        t.preset_everything,
+        true,
+        config.mode == CleanMode::Nothing,
+        None,
+    );
+    let preset_screenshots = CheckMenuItem::new(
+        t.preset_screenshots,
+        true,
+        config.mode == CleanMode::OnlyScreenshots,
+        None,
+    );
+    let preset_folders = CheckMenuItem::new(
+        t.preset_folders,
+        true,
+        config.mode == CleanMode::OnlyFolders,
+        None,
+    );
+    preset_menu.append(&preset_everything)?;
+    preset_menu.append(&preset_screenshots)?;
+    preset_menu.append(&preset_folders)?;
+
     menu.append(&auto)?;
     menu.append(&launch)?;
+    menu.append(&preset_menu)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&settings)?;
     menu.append(&cleanup)?;
@@ -1693,12 +1826,12 @@ fn build_tray(config: &Config) -> Result<TrayHandles, Box<dyn Error>> {
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&quit)?;
 
-    let icon = Icon::from_rgba(template_icon_rgba(), 32, 32)?;
+    let icon = Icon::from_rgba(tray_icon_rgba(), 32, 32)?;
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("Desktop Cleaner")
         .with_icon(icon)
-        .with_icon_as_template(true)
+        .with_icon_as_template(cfg!(not(target_os = "windows")))
         .with_menu_on_left_click(true)
         .build()?;
 
@@ -1716,7 +1849,46 @@ fn build_tray(config: &Config) -> Result<TrayHandles, Box<dyn Error>> {
         cleanup_id: cleanup.id().clone(),
         undo_id: undo.id().clone(),
         quit_id: quit.id().clone(),
+        presets: vec![
+            (
+                preset_everything.id().clone(),
+                CleanMode::Nothing,
+                preset_everything,
+            ),
+            (
+                preset_screenshots.id().clone(),
+                CleanMode::OnlyScreenshots,
+                preset_screenshots,
+            ),
+            (
+                preset_folders.id().clone(),
+                CleanMode::OnlyFolders,
+                preset_folders,
+            ),
+        ],
     })
+}
+
+/// Иконка для системного трея.
+///
+/// На Windows используется фирменный лаймовый цвет, чтобы иконка была видна
+/// и на светлой, и на тёмной панели задач. На macOS — шаблонная монохромная.
+#[cfg(target_os = "windows")]
+fn tray_icon_rgba() -> Vec<u8> {
+    let mut rgba = template_icon_rgba();
+    for pixel in rgba.chunks_exact_mut(4) {
+        if pixel[3] > 0 {
+            pixel[0] = 0xB6;
+            pixel[1] = 0xF0;
+            pixel[2] = 0x5A;
+        }
+    }
+    rgba
+}
+
+#[cfg(not(target_os = "windows"))]
+fn tray_icon_rgba() -> Vec<u8> {
+    template_icon_rgba()
 }
 
 /// Рисует минималистичную white-on-alpha иконку 32×32: рамка «архива» и стрелка.

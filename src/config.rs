@@ -63,6 +63,12 @@ pub struct Config {
     /// Запускать при входе в систему и держать агент живым.
     #[serde(default = "default_true")]
     pub launch_at_login: bool,
+    /// Папки, которые отслеживаются и очищаются.
+    ///
+    /// Пустой список означает стандартный Рабочий стол — так старые конфиги
+    /// и первый запуск сохраняют прежнее поведение.
+    #[serde(default)]
+    pub tracked_folders: Vec<PathBuf>,
     /// Язык интерфейса (`None` — определить по языку системы).
     #[serde(default)]
     pub language: Option<Language>,
@@ -103,6 +109,7 @@ impl Config {
         Self {
             enabled: true,
             launch_at_login: true,
+            tracked_folders: Vec::new(),
             language: None,
             mode: CleanMode::Nothing,
             exceptions: Vec::new(),
@@ -151,6 +158,20 @@ pub fn default_archive_dir_for(language: Language) -> PathBuf {
 /// `~/Documents/Desktop_Archive` (с разумными запасными вариантами).
 pub fn default_archive_dir() -> PathBuf {
     default_archive_dir_for(detect_system_language())
+}
+
+impl Config {
+    /// Папки для наблюдения и очистки с учётом значения по умолчанию.
+    ///
+    /// Если пользователь ничего не выбрал, возвращается стандартный
+    /// Рабочий стол.
+    pub fn effective_tracked_folders(&self) -> Vec<PathBuf> {
+        if self.tracked_folders.is_empty() {
+            resolve_desktop_dir().into_iter().collect()
+        } else {
+            self.tracked_folders.clone()
+        }
+    }
 }
 
 /// Папка Рабочего стола с учётом платформенных особенностей.
@@ -319,6 +340,7 @@ mod tests {
         let config = Config {
             enabled: true,
             launch_at_login: false,
+            tracked_folders: vec![dir.path().join("Desktop"), dir.path().join("Downloads")],
             language: Some(Language::Ru),
             mode: CleanMode::SelectedFormats(vec!["pdf".into(), "png".into()]),
             exceptions: vec!["important.docx".into()],
@@ -349,6 +371,7 @@ mod tests {
         object.remove("auto_delete_days");
         object.remove("language");
         object.remove("launch_at_login");
+        object.remove("tracked_folders");
         fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
 
         let loaded = Config::load_from(&path).expect("load");

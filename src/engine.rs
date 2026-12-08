@@ -45,7 +45,16 @@ pub fn run_cleanup_once(
     config: &Config,
     journal_path: &Path,
 ) -> io::Result<usize> {
-    run_cleanup_filtered(desktop_dir, config, journal_path, None)
+    run_cleanup_filtered(&[desktop_dir.to_path_buf()], config, journal_path, None)
+}
+
+/// Один проход уборки по нескольким отслеживаемым папкам.
+pub fn run_cleanup_many(
+    dirs: &[PathBuf],
+    config: &Config,
+    journal_path: &Path,
+) -> io::Result<usize> {
+    run_cleanup_filtered(dirs, config, journal_path, None)
 }
 
 /// Фоновый цикл очистки. Рассчитан на запуск в отдельном потоке.
@@ -56,7 +65,7 @@ pub fn run_cleanup_once(
 /// * поддерживает все три режима таймера;
 /// * завершается, когда `stop_signal` выставлен в `true`.
 pub fn start_watcher(
-    desktop_dir: PathBuf,
+    tracked_dirs: Vec<PathBuf>,
     config_path: PathBuf,
     journal_path: PathBuf,
     stop_signal: Arc<AtomicBool>,
@@ -74,15 +83,22 @@ pub fn start_watcher(
         }
     };
 
-    if let Err(err) = watcher.watch(&desktop_dir, RecursiveMode::NonRecursive) {
-        eprintln!(
-            "desktop_cleaner: не удалось наблюдать за {}: {err}",
-            desktop_dir.display()
-        );
-        return;
+    let mut active_dirs = tracked_dirs;
+    for dir in &active_dirs {
+        if let Err(err) = watcher.watch(dir, RecursiveMode::NonRecursive) {
+            eprintln!(
+                "desktop_cleaner: не удалось наблюдать за {}: {err}",
+                dir.display()
+            );
+        }
     }
 
     let mut config = Config::load_from(&config_path).unwrap_or_default();
+    sync_watched_dirs(
+        &mut watcher,
+        &mut active_dirs,
+        config.effective_tracked_folders(),
+    );
 
     let mut last_archive_cleanup = Instant::now();
 
@@ -90,7 +106,7 @@ pub fn start_watcher(
         && matches!(&config.timer, Timer::Immediate)
         && !settings_window_open(&config_path)
     {
-        run_and_log(&desktop_dir, &config, &journal_path);
+        run_and_log(&active_dirs, &config, &journal_path);
         cleanup_archive_if_due(&config, &mut last_archive_cleanup, true);
         drain_events(&receiver);
     }
@@ -104,20 +120,25 @@ pub fn start_watcher(
     while !stop_signal.load(Ordering::Relaxed) {
         // `Instant` на macOS может «замирать» во время сна, а `SystemTime`
         // продолжает идти. Большой разрыв означает пробуждение — после него
-        // нужно сразу проверить Рабочий стол, не дожидаясь событий FSEvents.
+        // нужно сразу проверить папки, не дожидаясь событий FSEvents.
         let now_wall = SystemTime::now();
         let woke_from_sleep = long_gap_since(last_wall, now_wall);
         last_wall = now_wall;
 
         if woke_from_sleep {
-            config = reload_config(&config_path, &config);
+            config = reload_and_sync(
+                &config_path,
+                &config,
+                &mut watcher,
+                &mut active_dirs,
+            );
             if config.enabled && !settings_window_open(&config_path) {
                 match config.timer.clone() {
                     Timer::Immediate => last_event = Some(Instant::now()),
                     Timer::Minutes(minutes) => {
                         let min_age = Duration::from_secs(minutes.saturating_mul(60));
                         if let Err(err) = run_cleanup_filtered(
-                            &desktop_dir,
+                            &active_dirs,
                             &config,
                             &journal_path,
                             Some(min_age),
@@ -138,7 +159,12 @@ pub fn start_watcher(
         match receiver.recv_timeout(POLL_TICK) {
             Ok(_) => {
                 // Настройки могли измениться в окне настроек — читаем заново.
-                config = reload_config(&config_path, &config);
+                config = reload_and_sync(
+                    &config_path,
+                    &config,
+                    &mut watcher,
+                    &mut active_dirs,
+                );
                 // В режимах Minutes/Daily события файловой системы не должны
                 // запускать уборку — там работает только периодический тикер.
                 if config.enabled && matches!(config.timer, Timer::Immediate) {
@@ -151,10 +177,15 @@ pub fn start_watcher(
         }
 
         // Периодически подхватываем переключение автоочистки из трея,
-        // даже если на рабочем столе не было событий.
+        // даже если в отслеживаемых папках не было событий.
         if last_config_refresh.elapsed() >= CONFIG_REFRESH_INTERVAL {
             last_config_refresh = Instant::now();
-            config = reload_config(&config_path, &config);
+            config = reload_and_sync(
+                &config_path,
+                &config,
+                &mut watcher,
+                &mut active_dirs,
+            );
         }
 
         if !config.enabled {
@@ -169,13 +200,18 @@ pub fn start_watcher(
                 let debounce_elapsed = last_event.is_some_and(|at| at.elapsed() >= DEBOUNCE);
                 if debounce_elapsed {
                     last_event = None;
-                    config = reload_config(&config_path, &config);
+                    config = reload_and_sync(
+                        &config_path,
+                        &config,
+                        &mut watcher,
+                        &mut active_dirs,
+                    );
 
                     if config.enabled
                         && matches!(&config.timer, Timer::Immediate)
                         && !settings_window_open(&config_path)
                     {
-                        run_and_log(&desktop_dir, &config, &journal_path);
+                        run_and_log(&active_dirs, &config, &journal_path);
                         cleanup_archive_if_due(&config, &mut last_archive_cleanup, true);
                     }
 
@@ -189,7 +225,12 @@ pub fn start_watcher(
 
                 if last_poll.elapsed() >= MINUTES_POLL_INTERVAL {
                     last_poll = Instant::now();
-                    config = reload_config(&config_path, &config);
+                    config = reload_and_sync(
+                        &config_path,
+                        &config,
+                        &mut watcher,
+                        &mut active_dirs,
+                    );
 
                     if let Timer::Minutes(minutes) = &config.timer {
                         if !config.enabled || settings_window_open(&config_path) {
@@ -197,7 +238,7 @@ pub fn start_watcher(
                         }
                         let min_age = Duration::from_secs(minutes.saturating_mul(60));
                         if let Err(err) = run_cleanup_filtered(
-                            &desktop_dir,
+                            &active_dirs,
                             &config,
                             &journal_path,
                             Some(min_age),
@@ -213,7 +254,12 @@ pub fn start_watcher(
 
                 if last_poll.elapsed() >= DAILY_POLL_INTERVAL {
                     last_poll = Instant::now();
-                    config = reload_config(&config_path, &config);
+                    config = reload_and_sync(
+                        &config_path,
+                        &config,
+                        &mut watcher,
+                        &mut active_dirs,
+                    );
 
                     if !config.enabled || settings_window_open(&config_path) {
                         continue;
@@ -223,12 +269,12 @@ pub fn start_watcher(
                         let now = Local::now();
                         let today = now.format("%Y-%m-%d").to_string();
 
-                        // «Догоняем» расписание, если Mac спал или приложение
+                        // «Догоняем» расписание, если компьютер спал или приложение
                         // запустилось позже указанного времени. Один проход
                         // в сутки, без пропусков из-за сна/блокировки экрана.
                         if daily_due(now, schedule, last_daily_date.as_deref()) {
                             last_daily_date = Some(today);
-                            run_and_log(&desktop_dir, &config, &journal_path);
+                            run_and_log(&active_dirs, &config, &journal_path);
                             cleanup_archive_if_due(&config, &mut last_archive_cleanup, true);
                         }
                     }
@@ -238,9 +284,44 @@ pub fn start_watcher(
     }
 }
 
+/// Перечитывает конфиг и, если набор папок изменился, переподписывает watcher.
+fn reload_and_sync<W: notify::Watcher>(
+    config_path: &Path,
+    fallback: &Config,
+    watcher: &mut W,
+    active_dirs: &mut Vec<PathBuf>,
+) -> Config {
+    let config = reload_config(config_path, fallback);
+    sync_watched_dirs(watcher, active_dirs, config.effective_tracked_folders());
+    config
+}
+
+fn sync_watched_dirs<W: notify::Watcher>(
+    watcher: &mut W,
+    active_dirs: &mut Vec<PathBuf>,
+    desired: Vec<PathBuf>,
+) {
+    if *active_dirs == desired {
+        return;
+    }
+
+    for dir in active_dirs.iter() {
+        let _ = watcher.unwatch(dir);
+    }
+    for dir in &desired {
+        if let Err(err) = watcher.watch(dir, RecursiveMode::NonRecursive) {
+            eprintln!(
+                "desktop_cleaner: не удалось наблюдать за {}: {err}",
+                dir.display()
+            );
+        }
+    }
+    *active_dirs = desired;
+}
+
 /// Общая реализация прохода с необязательным фильтром по возрасту.
 fn run_cleanup_filtered(
-    desktop_dir: &Path,
+    dirs: &[PathBuf],
     config: &Config,
     journal_path: &Path,
     min_age: Option<Duration>,
@@ -260,7 +341,7 @@ fn run_cleanup_filtered(
         ));
     };
 
-    if same_directory(desktop_dir, &config.archive_dir) {
+    if dirs.len() == 1 && same_directory(&dirs[0], &config.archive_dir) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             ERR_ARCHIVE_IS_DESKTOP,
@@ -271,42 +352,70 @@ fn run_cleanup_filtered(
     let mut journal = Journal::load_from(journal_path)?;
     let mut moved: Vec<MovedItem> = Vec::new();
 
-    for entry in fs::read_dir(desktop_dir)? {
-        let entry = entry?;
-        let path = entry.path();
-
-        // Архив может лежать прямо на Рабочем столе — его нельзя переносить
-        // в самого себя.
-        if path == config.archive_dir
-            || (path.is_dir()
-                && archive_identity
-                    .as_ref()
-                    .is_some_and(|archive| fs::canonicalize(&path).ok().as_ref() == Some(archive)))
-        {
+    for dir in dirs {
+        // Если папок несколько, архив внутри одной из них просто пропускаем.
+        if same_directory(dir, &config.archive_dir) {
             continue;
         }
 
-        if !should_archive(&path, config) {
-            continue;
-        }
-
-        if let Some(min_age) = min_age {
-            match file_age(&entry) {
-                Some(age) if age >= min_age => {}
-                _ => continue,
-            }
-        }
-
-        match move_to_archive(&path, config) {
-            Ok(destination) => moved.push(MovedItem {
-                from: path,
-                to: destination,
-            }),
-            // Объект исчез между чтением каталога и переносом — не ошибка.
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
             Err(err) => {
-                save_moved(&mut journal, moved, journal_path)?;
-                return Err(err);
+                if dirs.len() == 1 {
+                    save_moved(&mut journal, moved, journal_path)?;
+                    return Err(err);
+                }
+                eprintln!(
+                    "desktop_cleaner: не удалось прочитать {}: {err}",
+                    dir.display()
+                );
+                continue;
+            }
+        };
+
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    save_moved(&mut journal, moved, journal_path)?;
+                    return Err(err);
+                }
+            };
+            let path = entry.path();
+
+            // Архив может лежать прямо в отслеживаемой папке — его нельзя
+            // переносить в самого себя.
+            if path == config.archive_dir
+                || (path.is_dir()
+                    && archive_identity
+                        .as_ref()
+                        .is_some_and(|archive| fs::canonicalize(&path).ok().as_ref() == Some(archive)))
+            {
+                continue;
+            }
+
+            if !should_archive(&path, config) {
+                continue;
+            }
+
+            if let Some(min_age) = min_age {
+                match file_age(&entry) {
+                    Some(age) if age >= min_age => {}
+                    _ => continue,
+                }
+            }
+
+            match move_to_archive(&path, config) {
+                Ok(destination) => moved.push(MovedItem {
+                    from: path,
+                    to: destination,
+                }),
+                // Объект исчез между чтением каталога и переносом — не ошибка.
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    save_moved(&mut journal, moved, journal_path)?;
+                    return Err(err);
+                }
             }
         }
     }
@@ -318,7 +427,9 @@ fn run_cleanup_filtered(
     // Просим платформенный слой выровнять значки; macOS сам решает,
     // трогать ли Finder (временные папки в тестах не затрагиваются).
     if count > 0 {
-        crate::platform::tidy_desktop_icons(desktop_dir);
+        for dir in dirs {
+            crate::platform::tidy_desktop_icons(dir);
+        }
 
         let body = match config.resolved_language() {
             Language::Ru => format!(
@@ -412,8 +523,8 @@ fn cleanup_archive_if_due(config: &Config, last_run: &mut Instant, force: bool) 
     }
 }
 
-fn run_and_log(desktop_dir: &Path, config: &Config, journal_path: &Path) {
-    match run_cleanup_once(desktop_dir, config, journal_path) {
+fn run_and_log(dirs: &[PathBuf], config: &Config, journal_path: &Path) {
+    match run_cleanup_many(dirs, config, journal_path) {
         Ok(_) => {}
         // Другой процесс уже выполняет уборку/Undo — это не ошибка,
         // следующий тик/событие попробует снова.
@@ -541,6 +652,36 @@ mod tests {
             recorded, 40,
             "ни одна пачка не должна потеряться из-за гонки записи журнала"
         );
+    }
+
+    #[test]
+    fn cleanup_many_handles_all_tracked_folders_in_one_batch() {
+        use crate::journal::Journal;
+
+        let root = tempfile::tempdir().expect("temp dir");
+        let desktop = root.path().join("Desktop");
+        let downloads = root.path().join("Downloads");
+        let archive = root.path().join("Archive");
+        let journal_path = root.path().join("journal.json");
+
+        write(&desktop.join("note.txt"), "note");
+        write(&downloads.join("shot.png"), "png");
+
+        let cfg = config(archive, CleanMode::Nothing);
+        let count = run_cleanup_many(
+            &[desktop.clone(), downloads.clone()],
+            &cfg,
+            &journal_path,
+        )
+        .expect("cleanup");
+
+        assert_eq!(count, 2);
+        assert!(!desktop.join("note.txt").exists());
+        assert!(!downloads.join("shot.png").exists());
+
+        let journal = Journal::load_from(&journal_path).expect("journal");
+        assert_eq!(journal.batches.len(), 1, "все папки — одна пачка Undo");
+        assert_eq!(journal.batches[0].items.len(), 2);
     }
 
     #[test]
@@ -711,7 +852,7 @@ mod tests {
 
         let cfg = config(archive.clone(), CleanMode::OnlyFolders);
         let count = run_cleanup_filtered(
-            &desktop,
+            std::slice::from_ref(&desktop),
             &cfg,
             &journal_path,
             Some(Duration::from_secs(120 * 60)),
