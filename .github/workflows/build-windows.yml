@@ -126,12 +126,37 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "light failed" }
           Remove-Item dist\*.wixpdb -ErrorAction SilentlyContinue
 
+      - name: Prepare software OpenGL for screenshot
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # На hosted-раннере нет GPU-драйвера с OpenGL 2.0+, поэтому кладём
+          # рядом с exe программный Mesa (llvmpipe) — только для скриншота.
+          New-Item -ItemType Directory -Force -Path testrun | Out-Null
+          Copy-Item dist\desktop_cleaner.exe testrun\
+
+          $url = gh api repos/pal1000/mesa-dist-win/releases/latest `
+            --jq '.assets[] | select(.name | endswith("msvc.7z")) | .browser_download_url' `
+            | Select-Object -First 1
+          if (-not $url) { throw "Mesa asset not found" }
+
+          Invoke-WebRequest -Uri $url -OutFile mesa.7z
+          & "C:\Program Files\7-Zip\7z.exe" x mesa.7z -omesa -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "failed to extract Mesa" }
+          Copy-Item mesa\x64\* testrun\
+
       - name: Screenshot settings window (test mode)
         continue-on-error: true
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path screenshots | Out-Null
-          $proc = Start-Process -FilePath "dist\desktop_cleaner.exe" -ArgumentList "--test-mode" -PassThru
+          $exe = if (Test-Path "testrun\desktop_cleaner.exe") { "testrun\desktop_cleaner.exe" } else { "dist\desktop_cleaner.exe" }
+          $env:GALLIUM_DRIVER = "llvmpipe"
+          $env:LIBGL_ALWAYS_SOFTWARE = "1"
+          $env:MESA_GL_VERSION_OVERRIDE = "4.5"
+          $proc = Start-Process -FilePath $exe -ArgumentList "--test-mode" -PassThru
 
           Add-Type @"
           using System;
