@@ -62,13 +62,6 @@ jobs:
             "built=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           }
 
-      - name: Read version
-        id: version
-        shell: pwsh
-        run: |
-          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches.Groups[1].Value
-          "value=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-
       - name: Package portable builds
         shell: pwsh
         run: |
@@ -112,11 +105,18 @@ jobs:
 
           New-Item -ItemType Directory -Force -Path msbuild | Out-Null
           Copy-Item dist\desktop_cleaner.exe, assets\icon.ico msbuild\
+
+          # Подставляем версию и путь в шаблон: так candle не зависит от
+          # разбора -d-аргументов в PowerShell.
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches.Groups[1].Value
+          $template = Get-Content packaging\windows\DesktopCleaner.wxs -Raw
+          $template = $template.Replace('__VERSION__', $version)
+          $template = $template.Replace('__SOURCE_DIR__', "$PWD\msbuild")
+          Set-Content -Path msbuild\DesktopCleaner.wxs -Value $template -Encoding UTF8
+
           & "$wix\candle.exe" -nologo `
-            -dVersion=${{ steps.version.outputs.value }} `
-            -dSourceDir="$PWD\msbuild" `
             -out "msbuild\DesktopCleaner.wixobj" `
-            packaging\windows\DesktopCleaner.wxs
+            msbuild\DesktopCleaner.wxs
           if ($LASTEXITCODE -ne 0) { throw "candle failed" }
           & "$wix\light.exe" -nologo `
             -out "dist\DesktopCleaner-Windows-x64.msi" `

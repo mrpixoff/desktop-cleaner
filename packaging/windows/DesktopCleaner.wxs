@@ -2,16 +2,14 @@
 <!--
   WiX 3 installer for Desktop Cleaner (Windows x64).
 
-  Build parameters:
-    -dVersion=1.1.1
-    -dSourceDir=<folder with desktop_cleaner.exe and icon.ico>
+  The CI build replaces __VERSION__ and __SOURCE_DIR__ before calling candle.
 -->
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
   <Product
     Id="*"
     Name="Desktop Cleaner"
     Language="1033"
-    Version="$(var.Version)"
+    Version="__VERSION__"
     Manufacturer="mrpixoff"
     UpgradeCode="7B1E6B2C-3C7E-4A7B-9E43-1B7C5C9F0D21">
 
@@ -25,7 +23,7 @@
     <MajorUpgrade DowngradeErrorMessage="A newer version of Desktop Cleaner is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
-    <Icon Id="AppIcon" SourceFile="$(var.SourceDir)\icon.ico" />
+    <Icon Id="AppIcon" SourceFile="__SOURCE_DIR__\icon.ico" />
     <Property Id="ARPPRODUCTICON" Value="AppIcon" />
     <Property Id="ARPNOMODIFY" Value="1" />
 
@@ -35,7 +33,7 @@
           <Component Id="MainExecutable" Guid="*">
             <File
               Id="DesktopCleanerExe"
-              Source="$(var.SourceDir)\desktop_cleaner.exe"
+              Source="__SOURCE_DIR__\desktop_cleaner.exe"
               KeyPath="yes">
               <Shortcut
                 Id="StartMenuShortcut"
