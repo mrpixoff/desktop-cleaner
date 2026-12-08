@@ -17,6 +17,11 @@ mod windows;
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod fallback;
 
+// Чистая Windows-логика (пути, экранирование, UTF-16, Toast XML) собирается
+// и на Windows, и в тестах на macOS, чтобы её можно было проверять локально.
+#[cfg(any(target_os = "windows", test))]
+mod win_shared;
+
 #[cfg(target_os = "macos")]
 use macos as imp;
 #[cfg(target_os = "windows")]
@@ -36,6 +41,29 @@ pub fn detect_system_language() -> Language {
 /// Путь к Рабочему столу с учётом платформенных особенностей.
 pub fn resolve_desktop_dir() -> Option<PathBuf> {
     imp::resolve_desktop_dir()
+}
+
+/// Стандартная папка «Загрузки» (`Downloads`).
+pub fn downloads_dir() -> Option<PathBuf> {
+    imp::downloads_dir()
+}
+
+/// Стандартная папка «Документы» (`Documents`).
+pub fn documents_dir() -> Option<PathBuf> {
+    imp::documents_dir()
+}
+
+/// Стандартная папка «Изображения» (`Pictures`).
+pub fn pictures_dir() -> Option<PathBuf> {
+    imp::pictures_dir()
+}
+
+/// Показывает системное уведомление.
+///
+/// На macOS это no-op (у приложения есть только менюбар), на Windows —
+/// нативный Toast Notification.
+pub fn notify(title: &str, body: &str) {
+    imp::notify(title, body)
 }
 
 /// Реальный статус автозапуска в системе.

@@ -2,7 +2,7 @@
 
 use crate::archive::{cleanup_expired_archive, move_to_archive};
 use crate::classify::should_archive;
-use crate::config::{Config, Timer};
+use crate::config::{Config, Language, Timer};
 use crate::journal::{Journal, MovedItem};
 use crate::lock::{operations_lock_path, settings_window_open, FileLock};
 use chrono::Local;
@@ -319,6 +319,16 @@ fn run_cleanup_filtered(
     // трогать ли Finder (временные папки в тестах не затрагиваются).
     if count > 0 {
         crate::platform::tidy_desktop_icons(desktop_dir);
+
+        let body = match config.resolved_language() {
+            Language::Ru => format!(
+                "Перенесено объектов: {count}. Откат доступен в трее."
+            ),
+            Language::En => format!(
+                "Moved {count} items to archive. Undo is available from the tray."
+            ),
+        };
+        crate::platform::notify("Desktop Cleaner", &body);
     }
 
     Ok(count)

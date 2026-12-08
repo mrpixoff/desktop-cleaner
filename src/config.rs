@@ -142,7 +142,7 @@ pub fn default_archive_dir_for(language: Language) -> PathBuf {
         Language::Ru => "Архив рабочего стола",
     };
 
-    dirs::document_dir()
+    crate::platform::documents_dir()
         .or_else(|| dirs::home_dir().map(|home| home.join("Documents")))
         .unwrap_or_else(|| PathBuf::from("."))
         .join(name)

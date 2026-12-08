@@ -78,6 +78,24 @@ pub fn resolve_desktop_dir() -> Option<PathBuf> {
     None
 }
 
+/// Стандартная папка «Загрузки».
+pub fn downloads_dir() -> Option<PathBuf> {
+    dirs::download_dir()
+}
+
+/// Стандартная папка «Документы».
+pub fn documents_dir() -> Option<PathBuf> {
+    dirs::document_dir()
+}
+
+/// Стандартная папка «Изображения».
+pub fn pictures_dir() -> Option<PathBuf> {
+    dirs::picture_dir()
+}
+
+/// Системные уведомления на macOS не используются (только менюбар).
+pub fn notify(_title: &str, _body: &str) {}
+
 /// Путь к LaunchAgent plist в домашней библиотеке пользователя.
 pub fn launch_agent_plist_path() -> io::Result<PathBuf> {
     let home = dirs::home_dir()

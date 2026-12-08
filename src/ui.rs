@@ -702,6 +702,13 @@ impl SettingsApp {
             Ok(count) => {
                 self.status = t.restored(count);
                 self.status_is_error = false;
+                if count > 0 {
+                    let body = match self.language {
+                        Language::Ru => format!("Возвращено объектов: {count}."),
+                        Language::En => format!("Restored {count} items from the archive."),
+                    };
+                    crate::platform::notify("Desktop Cleaner", &body);
+                }
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                 self.status = t.busy();
@@ -1558,9 +1565,23 @@ impl TrayApp {
             });
         } else if self.undo_id.as_ref() == Some(id) {
             let journal_path = self.journal_path.clone();
-            std::thread::spawn(move || match undo_last_batch(&journal_path) {
-                Ok(count) => eprintln!("desktop_cleaner: восстановлено объектов: {count}"),
-                Err(err) => eprintln!("desktop_cleaner: ошибка восстановления: {err}"),
+            let config_path = self.config_path.clone();
+            std::thread::spawn(move || {
+                match undo_last_batch(&journal_path) {
+                    Ok(0) => {}
+                    Ok(count) => {
+                        let language = Config::load_from(&config_path)
+                            .map(|config| config.resolved_language())
+                            .unwrap_or(Language::En);
+                        let body = match language {
+                            Language::Ru => format!("Возвращено объектов: {count}."),
+                            Language::En => format!("Restored {count} items from the archive."),
+                        };
+                        crate::platform::notify("Desktop Cleaner", &body);
+                        eprintln!("desktop_cleaner: восстановлено объектов: {count}");
+                    }
+                    Err(err) => eprintln!("desktop_cleaner: ошибка восстановления: {err}"),
+                }
             });
         } else if self.quit_id.as_ref() == Some(id) {
             self.exit = true;

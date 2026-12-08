@@ -24,6 +24,20 @@ pub fn resolve_desktop_dir() -> Option<PathBuf> {
     dirs::desktop_dir().filter(|path| path.exists())
 }
 
+pub fn downloads_dir() -> Option<PathBuf> {
+    dirs::download_dir()
+}
+
+pub fn documents_dir() -> Option<PathBuf> {
+    dirs::document_dir()
+}
+
+pub fn pictures_dir() -> Option<PathBuf> {
+    dirs::picture_dir()
+}
+
+pub fn notify(_title: &str, _body: &str) {}
+
 pub fn autostart_status() -> Option<bool> {
     None
 }
