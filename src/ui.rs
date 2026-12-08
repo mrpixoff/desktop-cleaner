@@ -369,10 +369,18 @@ pub fn run_settings_window(
     // уборку: иначе файлы исчезают прямо во время настройки расписания.
     let _presence = SettingsPresence::create(&settings_marker_path(&config_path)).ok();
 
+    // Иконка окна (и заголовка на Windows): 64x64 RGBA, упакована в бинарник.
+    let icon = egui::IconData {
+        rgba: include_bytes!("../assets/icon_64.rgba").to_vec(),
+        width: 64,
+        height: 64,
+    };
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([420.0, 620.0])
-            .with_resizable(false),
+            .with_resizable(false)
+            .with_icon(icon),
         centered: true,
         ..Default::default()
     };

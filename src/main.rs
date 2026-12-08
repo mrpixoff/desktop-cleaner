@@ -4,6 +4,9 @@
 // В релизной сборке Windows не показываем консольное окно.
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod selftest;
+
+use desktop_cleaner::config::{Config, Language};
 use desktop_cleaner::engine::start_watcher;
 use desktop_cleaner::ui;
 use std::fs;
@@ -21,6 +24,29 @@ fn main() {
     }
 }
 
+/// Разбирает `--lang ru|en` (или `--lang=ru`) для CI-скриншотов.
+fn requested_language(args: &[String]) -> Option<Language> {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let value = if let Some(value) = arg.strip_prefix("--lang=") {
+            Some(value)
+        } else if arg == "--lang" {
+            args.next().map(String::as_str)
+        } else {
+            None
+        };
+
+        if let Some(value) = value {
+            return match value.to_ascii_lowercase().as_str() {
+                "ru" | "russian" => Some(Language::Ru),
+                "en" | "english" => Some(Language::En),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = dirs::config_dir()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no config directory"))?
@@ -35,13 +61,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let test_mode = args.iter().any(|arg| arg == "--test-mode");
     if test_mode || args.iter().any(|arg| arg == "--settings") {
-        let tracked_dirs = desktop_cleaner::config::Config::load_from(&config_path)
-            .unwrap_or_default()
-            .effective_tracked_folders();
-
-        // Режим для CI: показываем окно несколько секунд и выходим сами,
-        // чтобы сборка могла снять скриншот и не оставить висящий процесс.
         if test_mode {
+            // В CI не показываем системные тосты: headless-сессия не должна
+            // зависеть от WinRT.
+            std::env::set_var("DESKTOP_CLEANER_NO_NOTIFY", "1");
+
+            // Функциональная проверка: файлы, автозапуск, уборка, Undo.
+            selftest::run(&data_dir, &config_path, &journal_path);
+
+            // `--lang ru` переключает язык перед снимком экрана.
+            if let Some(language) = requested_language(&args) {
+                let mut config = Config::load_from(&config_path).unwrap_or_default();
+                config.language = Some(language);
+                let _ = config.save_to(&config_path);
+            }
+
+            let tracked_dirs = Config::load_from(&config_path)
+                .unwrap_or_default()
+                .effective_tracked_folders();
+
+            // Показываем окно несколько секунд и выходим сами, чтобы сборка
+            // могла снять скриншот и не оставить висящий процесс.
             let log_path = data_dir.join("test-mode.log");
             let _ = fs::write(&log_path, "settings window starting\n");
             std::thread::spawn(|| {
@@ -59,6 +99,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
 
+        let tracked_dirs = Config::load_from(&config_path)
+            .unwrap_or_default()
+            .effective_tracked_folders();
         ui::run_settings_window(config_path, journal_path, tracked_dirs)?;
         return Ok(());
     }

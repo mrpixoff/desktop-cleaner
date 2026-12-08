@@ -149,81 +149,35 @@ jobs:
           Write-Host "Mesa files copied:"
           Get-ChildItem testrun\*.dll | Select-Object -ExpandProperty Name
 
-      - name: Screenshot settings window (test mode)
+      - name: Screenshot settings window (EN)
         continue-on-error: true
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path screenshots | Out-Null
           $exe = if (Test-Path "testrun\desktop_cleaner.exe") { "testrun\desktop_cleaner.exe" } else { "dist\desktop_cleaner.exe" }
-          $env:GALLIUM_DRIVER = "llvmpipe"
-          $env:MESA_LOADER_DRIVER_OVERRIDE = "llvmpipe"
-          $env:LIBGL_ALWAYS_SOFTWARE = "1"
-          $env:MESA_GL_VERSION_OVERRIDE = "4.5"
-          $env:PATH = "$PWD\testrun;$PWD\dist;$env:PATH"
-          Write-Host "Exe: $exe; local opengl32: $(Test-Path 'testrun\opengl32.dll')"
-          $proc = Start-Process -FilePath $exe -ArgumentList "--test-mode" -WorkingDirectory (Split-Path $exe) -PassThru
+          .github/scripts/capture-settings.ps1 -Exe $exe -Output "$PWD\screenshots\windows-settings.png"
 
-          Add-Type @"
-          using System;
-          using System.Runtime.InteropServices;
-          public class WinCap {
-            [StructLayout(LayoutKind.Sequential)]
-            public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
-            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
-            [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdc, uint flags);
-            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
-            [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int cmd);
+      - name: Screenshot settings window (RU)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path screenshots | Out-Null
+          $exe = if (Test-Path "testrun\desktop_cleaner.exe") { "testrun\desktop_cleaner.exe" } else { "dist\desktop_cleaner.exe" }
+          .github/scripts/capture-settings.ps1 -Exe $exe -Language "ru" -Output "$PWD\screenshots\windows-settings-ru.png"
+
+      - name: Verify Windows functions (self-test)
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:APPDATA "DesktopCleaner\self-test.log"
+          if (-not (Test-Path $log)) {
+            throw "self-test.log not found at $log"
           }
-          "@
+          Get-Content $log
+          Copy-Item $log "$PWD\screenshots\self-test.log"
 
-          try {
-            $hwnd = [IntPtr]::Zero
-            for ($i = 0; $i -lt 30; $i++) {
-              Start-Sleep -Milliseconds 500
-              $proc.Refresh()
-              if ($proc.HasExited) { break }
-              if ($proc.MainWindowHandle -ne [IntPtr]::Zero) {
-                $hwnd = $proc.MainWindowHandle
-                break
-              }
-            }
-
-            if ($hwnd -eq [IntPtr]::Zero) {
-              $log = Join-Path $env:APPDATA "DesktopCleaner\test-mode.log"
-              if (Test-Path $log) { Get-Content $log }
-              throw "settings window did not appear"
-            }
-
-            # Даём egui отрисовать первый кадр.
-            Start-Sleep -Seconds 2
-            [WinCap]::ShowWindow($hwnd, 9) | Out-Null
-            $foregrounded = [WinCap]::SetForegroundWindow($hwnd)
-            Start-Sleep -Seconds 1
-
-            $rect = New-Object WinCap+RECT
-            [WinCap]::GetWindowRect($hwnd, [ref]$rect) | Out-Null
-            $width = $rect.Right - $rect.Left
-            $height = $rect.Bottom - $rect.Top
-
-            Add-Type -AssemblyName System.Drawing
-            $bitmap = New-Object System.Drawing.Bitmap $width, $height
-            $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-
-            if ($foregrounded) {
-              # Окно на переднем плане — снимаем реальный GPU-кадр.
-              $graphics.CopyFromScreen($rect.Left, $rect.Top, 0, 0, (New-Object System.Drawing.Size $width, $height))
-            } else {
-              # Иначе просим окно отрисоваться в память.
-              $hdc = $graphics.GetHdc()
-              [WinCap]::PrintWindow($hwnd, $hdc, 2) | Out-Null
-              $graphics.ReleaseHdc($hdc)
-            }
-
-            $graphics.Dispose()
-            $bitmap.Save("$PWD\screenshots\windows-settings.png", [System.Drawing.Imaging.ImageFormat]::Png)
-            $bitmap.Dispose()
-          } finally {
-            if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+          $text = Get-Content $log -Raw
+          if ($text -notmatch 'SELF-TEST: PASS') {
+            throw "functional self-test failed"
           }
 
       - name: Upload build artifacts
@@ -237,7 +191,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: DesktopCleaner-Windows-screenshot
-          path: screenshots/windows-settings.png
+          path: screenshots/*
           if-no-files-found: warn
 
       - name: Attach to release

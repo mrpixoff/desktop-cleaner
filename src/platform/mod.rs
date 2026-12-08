@@ -65,7 +65,7 @@ pub fn pictures_dir() -> Option<PathBuf> {
 pub fn notify(title: &str, body: &str) {
     // В тестах не трогаем системные уведомления: WinRT/тосты в headless CI
     // могут уронить процесс и утащить за собой остальные тесты.
-    if cfg!(test) {
+    if cfg!(test) || std::env::var_os("DESKTOP_CLEANER_NO_NOTIFY").is_some() {
         return;
     }
 
