@@ -46,5 +46,10 @@ windows = { version = "0.62", features = [
     "UI_Notifications",
 ] }
 
+# Ресурсы `.exe` (иконка, версия) собираются только на Windows.
+# Зависимость обычная: build-скрипт компилируется под хост, а не под target.
+[build-dependencies]
+winresource = "0.1"
+
 [dev-dependencies]
 tempfile = "3"

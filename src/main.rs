@@ -33,10 +33,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // Дочерний процесс: только окно настроек, без менюбара.
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|arg| arg == "--settings") {
+    let test_mode = args.iter().any(|arg| arg == "--test-mode");
+    if test_mode || args.iter().any(|arg| arg == "--settings") {
         let tracked_dirs = desktop_cleaner::config::Config::load_from(&config_path)
             .unwrap_or_default()
             .effective_tracked_folders();
+
+        // Режим для CI: показываем окно несколько секунд и выходим сами,
+        // чтобы сборка могла снять скриншот и не оставить висящий процесс.
+        if test_mode {
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_secs(12));
+                std::process::exit(0);
+            });
+        }
+
         ui::run_settings_window(config_path, journal_path, tracked_dirs)?;
         return Ok(());
     }
