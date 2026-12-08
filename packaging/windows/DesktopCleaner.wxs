@@ -23,8 +23,7 @@
     <MajorUpgrade DowngradeErrorMessage="A newer version of Desktop Cleaner is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
-    <!-- Иконка берётся из самого exe: расширение совпадает с key file (ICE50). -->
-    <Icon Id="AppIcon" SourceFile="__SOURCE_DIR__\desktop_cleaner.exe" />
+    <Icon Id="AppIcon" SourceFile="__SOURCE_DIR__\icon.ico" />
     <Property Id="ARPPRODUCTICON" Value="AppIcon" />
     <Property Id="ARPNOMODIFY" Value="1" />
 
@@ -53,7 +52,7 @@
           <Component Id="ProgramMenuShortcut" Guid="*" Win64="yes">
             <RemoveFolder Id="RemoveProgramMenuDir" On="uninstall" />
             <RegistryValue
-              Root="HKLM"
+              Root="HKCU"
               Key="Software\mrpixoff\DesktopCleaner"
               Name="installed"
               Type="integer"

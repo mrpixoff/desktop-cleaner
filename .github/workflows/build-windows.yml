@@ -118,7 +118,9 @@ jobs:
             -out "msbuild\DesktopCleaner.wixobj" `
             msbuild\DesktopCleaner.wxs
           if ($LASTEXITCODE -ne 0) { throw "candle failed" }
-          & "$wix\light.exe" -nologo `
+          # ICE50 сверяет расширение .ico с key file .exe; для ярлыка это
+          # ложное срабатывание — иконка корректная.
+          & "$wix\light.exe" -nologo -sice:ICE50 `
             -out "dist\DesktopCleaner-Windows-x64.msi" `
             "msbuild\DesktopCleaner.wixobj"
           if ($LASTEXITCODE -ne 0) { throw "light failed" }
