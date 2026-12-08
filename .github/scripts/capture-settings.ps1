@@ -29,6 +29,7 @@ public class WinCap {
   [StructLayout(LayoutKind.Sequential)]
   public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+  [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hWnd, int attr, out RECT rect, int size);
   [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdc, uint flags);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int cmd);
@@ -59,8 +60,14 @@ try {
   $foregrounded = [WinCap]::SetForegroundWindow($hwnd)
   Start-Sleep -Seconds 1
 
+  # DWMWA_EXTENDED_FRAME_BOUNDS excludes the invisible DWM shadow, which a
+  # plain GetWindowRect would include and show the desktop bleeding through.
   $rect = New-Object WinCap+RECT
-  [WinCap]::GetWindowRect($hwnd, [ref]$rect) | Out-Null
+  $dwm = [WinCap]::DwmGetWindowAttribute(
+    $hwnd, 9, [ref]$rect, [System.Runtime.InteropServices.Marshal]::SizeOf($rect))
+  if ($dwm -ne 0) {
+    [WinCap]::GetWindowRect($hwnd, [ref]$rect) | Out-Null
+  }
   $width = $rect.Right - $rect.Left
   $height = $rect.Bottom - $rect.Top
 
