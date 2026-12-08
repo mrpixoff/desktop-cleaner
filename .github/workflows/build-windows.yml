@@ -138,7 +138,7 @@ jobs:
           Copy-Item dist\desktop_cleaner.exe testrun\
 
           $url = gh api repos/pal1000/mesa-dist-win/releases/latest `
-            --jq '.assets[] | select(.name | endswith("msvc.7z")) | .browser_download_url' `
+            --jq '.assets[] | select(.name | endswith("release-msvc.7z")) | .browser_download_url' `
             | Select-Object -First 1
           if (-not $url) { throw "Mesa asset not found" }
 
@@ -146,6 +146,8 @@ jobs:
           & "C:\Program Files\7-Zip\7z.exe" x mesa.7z -omesa -y | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "failed to extract Mesa" }
           Copy-Item mesa\x64\* testrun\
+          Write-Host "Mesa files copied:"
+          Get-ChildItem testrun\*.dll | Select-Object -ExpandProperty Name
 
       - name: Screenshot settings window (test mode)
         continue-on-error: true
@@ -154,9 +156,12 @@ jobs:
           New-Item -ItemType Directory -Force -Path screenshots | Out-Null
           $exe = if (Test-Path "testrun\desktop_cleaner.exe") { "testrun\desktop_cleaner.exe" } else { "dist\desktop_cleaner.exe" }
           $env:GALLIUM_DRIVER = "llvmpipe"
+          $env:MESA_LOADER_DRIVER_OVERRIDE = "llvmpipe"
           $env:LIBGL_ALWAYS_SOFTWARE = "1"
           $env:MESA_GL_VERSION_OVERRIDE = "4.5"
-          $proc = Start-Process -FilePath $exe -ArgumentList "--test-mode" -PassThru
+          $env:PATH = "$PWD\testrun;$PWD\dist;$env:PATH"
+          Write-Host "Exe: $exe; local opengl32: $(Test-Path 'testrun\opengl32.dll')"
+          $proc = Start-Process -FilePath $exe -ArgumentList "--test-mode" -WorkingDirectory (Split-Path $exe) -PassThru
 
           Add-Type @"
           using System;
