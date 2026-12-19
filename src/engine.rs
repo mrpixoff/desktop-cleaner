@@ -1,6 +1,6 @@
 //! Движок очистки: разовый проход и фоновое наблюдение за рабочим столом.
 
-use crate::archive::{cleanup_expired_archive, move_to_archive};
+use crate::archive::{cleanup_expired_archive, destination_for, move_path};
 use crate::classify::should_archive;
 use crate::config::{Config, Timer};
 use crate::journal::{Journal, MovedItem};
@@ -269,7 +269,8 @@ fn run_cleanup_filtered(
 
     let archive_identity = fs::canonicalize(&config.archive_dir).ok();
     let mut journal = Journal::load_from(journal_path)?;
-    let mut moved: Vec<MovedItem> = Vec::new();
+    let mut batch_started = false;
+    let mut count = 0usize;
 
     for entry in fs::read_dir(desktop_dir)? {
         let entry = entry?;
@@ -297,22 +298,29 @@ fn run_cleanup_filtered(
             }
         }
 
-        match move_to_archive(&path, config) {
-            Ok(destination) => moved.push(MovedItem {
-                from: path,
-                to: destination,
-            }),
+        let destination = match destination_for(&path, config) {
+            Ok(destination) => destination,
             // Объект исчез между чтением каталога и переносом — не ошибка.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+
+        // Write-ahead: фиксируем перемещение в журнале ДО переноса.
+        // Если запись не удалась, файл остаётся на месте и не теряется
+        // из истории Undo.
+        if !batch_started {
+            journal.begin_batch();
+            batch_started = true;
+        }
+
+        let mut save = |journal: &Journal| journal.save_to(journal_path);
+        match record_and_move(&mut journal, &path, &destination, &mut save) {
+            Ok(()) => count += 1,
+            // Файл исчез после записи в журнал — не ошибка.
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => {
-                save_moved(&mut journal, moved, journal_path)?;
-                return Err(err);
-            }
+            Err(err) => return Err(err),
         }
     }
-
-    let count = moved.len();
-    save_moved(&mut journal, moved, journal_path)?;
 
     // Finder иногда оставляет пустые «дыры» на месте убранных файлов.
     // Просим его выровнять значки, но только для настоящего Рабочего стола,
@@ -339,6 +347,41 @@ fn is_real_desktop(desktop_dir: &Path) -> bool {
     same_directory(&real_desktop, desktop_dir)
 }
 
+/// Записывает перемещение в журнал **до** переноса и только затем двигает файл.
+///
+/// `save` вынесен параметром, чтобы тест мог смоделировать сбой записи и
+/// убедиться, что файл остаётся на месте. Если запись не удалась, элемент
+/// убирается из in-memory пачки и перенос не выполняется.
+fn record_and_move<F>(
+    journal: &mut Journal,
+    from: &Path,
+    to: &Path,
+    save: &mut F,
+) -> io::Result<()>
+where
+    F: FnMut(&Journal) -> io::Result<()>,
+{
+    journal.push_last_item(MovedItem {
+        from: from.to_path_buf(),
+        to: to.to_path_buf(),
+    });
+
+    if let Err(err) = save(journal) {
+        journal.pop_last_item();
+        return Err(err);
+    }
+
+    match move_path(from, to) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            // Перенос не состоялся: не оставляем «висячую» запись в истории.
+            journal.pop_last_item();
+            let _ = save(journal);
+            Err(err)
+        }
+    }
+}
+
 fn same_directory(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
@@ -348,19 +391,6 @@ fn same_directory(a: &Path, b: &Path) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
-}
-
-fn save_moved(
-    journal: &mut Journal,
-    moved: Vec<MovedItem>,
-    journal_path: &Path,
-) -> io::Result<()> {
-    if moved.is_empty() {
-        return Ok(());
-    }
-
-    journal.record_batch(moved);
-    journal.save_to(journal_path)
 }
 
 fn reload_config(config_path: &Path, fallback: &Config) -> Config {
@@ -695,6 +725,55 @@ mod tests {
         assert_eq!(count, 0);
         assert!(desktop.join(".DS_Store").exists());
         assert!(!journal_path.exists());
+    }
+
+    #[test]
+    fn journal_write_failure_happens_before_move() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let desktop = root.path().join("Desktop");
+        let archive = root.path().join("Archive");
+        let journal_path = root.path().join("journal.json");
+        let source = desktop.join("note.txt");
+        write(&source, "important");
+
+        let cfg = config(archive.clone(), CleanMode::OnlyFolders);
+        let destination = destination_for(&source, &cfg).expect("destination");
+
+        let mut journal = Journal::default();
+        journal.begin_batch();
+
+        let mut save_calls = 0usize;
+        let mut failing_save = |_: &Journal| -> io::Result<()> {
+            save_calls += 1;
+            Err(io::Error::other("disk full"))
+        };
+        let err = record_and_move(&mut journal, &source, &destination, &mut failing_save)
+            .expect_err("сбой записи журнала должен вернуть ошибку");
+
+        assert!(err.to_string().contains("disk full"));
+        assert_eq!(save_calls, 1, "журнал должен пытаться сохраниться до переноса");
+        assert!(source.exists(), "при сбое журнала файл обязан остаться на столе");
+        assert!(
+            !destination.exists(),
+            "перенос не должен начинаться без записи в журнал"
+        );
+        assert!(
+            journal.batches.is_empty(),
+            "несохранённый элемент не должен оставаться в памяти"
+        );
+
+        // После исчезновения причины сбоя повторный проход сохраняет запись
+        // и только потом переносит файл.
+        let mut save = |journal: &Journal| journal.save_to(&journal_path);
+        record_and_move(&mut journal, &source, &destination, &mut save).expect("retry move");
+
+        assert!(!source.exists());
+        assert!(destination.exists());
+        let loaded = Journal::load_from(&journal_path).expect("load journal");
+        assert_eq!(loaded.batches.len(), 1);
+        assert_eq!(loaded.batches[0].items.len(), 1);
+        assert_eq!(loaded.batches[0].items[0].from, source);
+        assert_eq!(loaded.batches[0].items[0].to, destination);
     }
 
     #[test]

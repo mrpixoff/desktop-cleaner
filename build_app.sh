@@ -17,14 +17,24 @@ ZIP_PATH="$ROOT_DIR/DesktopCleaner-macOS-AppleSilicon.zip"
 DMG_PATH="$ROOT_DIR/DesktopCleaner-macOS-AppleSilicon.dmg"
 DMG_STAGING_DIR="$ROOT_DIR/build/dmg"
 
-echo "==> cargo build --release"
-cargo build --release
+# Релиз называется AppleSilicon, поэтому бинарник обязан быть arm64,
+# даже если скрипт запустили на Intel-маке или под Rosetta.
+TARGET="aarch64-apple-darwin"
+BINARY="$ROOT_DIR/target/$TARGET/release/desktop_cleaner"
+
+echo "==> cargo build --release --target $TARGET"
+cargo build --release --target "$TARGET"
+
+if ! lipo -archs "$BINARY" | grep -qw arm64; then
+    echo "Ошибка: $BINARY не является arm64-бинарником" >&2
+    exit 1
+fi
 
 echo "==> Сборка бандла $APP_NAME.app"
 rm -rf "$APP_DIR" "$ICONSET_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$ICONSET_DIR"
 
-cp "$ROOT_DIR/target/release/desktop_cleaner" "$MACOS_DIR/desktop_cleaner"
+cp "$BINARY" "$MACOS_DIR/desktop_cleaner"
 chmod +x "$MACOS_DIR/desktop_cleaner"
 
 echo "==> Генерация иконки"

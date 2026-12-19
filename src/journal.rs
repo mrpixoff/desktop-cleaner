@@ -104,12 +104,43 @@ impl Journal {
             self.batches.drain(..excess);
         }
     }
+
+    /// Начинает новую пустую пачку для write-ahead записи.
+    ///
+    /// Движок добавляет в неё элементы по одному и сохраняет журнал до
+    /// фактического переноса каждого файла.
+    pub fn begin_batch(&mut self) {
+        self.record_batch(Vec::new());
+    }
+
+    /// Добавляет элемент в последнюю (текущую) пачку.
+    pub fn push_last_item(&mut self, item: MovedItem) {
+        if let Some(batch) = self.batches.last_mut() {
+            batch.items.push(item);
+        } else {
+            self.record_batch(vec![item]);
+        }
+    }
+
+    /// Убирает последний элемент текущей пачки; пустую пачку удаляет.
+    pub fn pop_last_item(&mut self) -> Option<MovedItem> {
+        let batch = self.batches.last_mut()?;
+        let item = batch.items.pop()?;
+        if batch.items.is_empty() {
+            self.batches.pop();
+        }
+        Some(item)
+    }
 }
 
 /// Откатывает последнюю пачку из журнала: возвращает объекты из `to` в `from`.
 ///
-/// Пачка удаляется из журнала. Если на исходном месте уже есть объект
-/// с таким же именем, восстановленный получает суффикс ` (2)`, ` (3)` и т.д.
+/// Пачка удаляется из журнала только после успешного восстановления всех
+/// её элементов. Если часть файлов вернуть не удалось, они остаются в
+/// журнале для повторной попытки, а функция возвращает ошибку с указанием,
+/// сколько объектов восстановлено и сколько осталось в истории. Если на
+/// исходном месте уже есть объект с таким же именем, восстановленный
+/// получает суффикс ` (2)`, ` (3)` и т.д.
 ///
 /// Возвращает количество успешно восстановленных элементов. Отсутствующие
 /// в архиве объекты пропускаются, ошибки отдельных переносов не прерывают
@@ -131,17 +162,19 @@ pub fn undo_last_batch(journal_path: &Path) -> io::Result<usize> {
     };
 
     let mut restored = 0usize;
+    let mut failed: Vec<MovedItem> = Vec::new();
     let mut first_error: Option<io::Error> = None;
 
     for item in batch.items.iter().rev() {
+        // Объекта уже нет в архиве — восстанавливать нечего.
         if !item.to.exists() {
             continue;
         }
 
-        let result = restore_item(item);
-        match result {
+        match restore_item(item) {
             Ok(()) => restored += 1,
             Err(err) => {
+                failed.push(item.clone());
                 if first_error.is_none() {
                     first_error = Some(err);
                 }
@@ -149,15 +182,33 @@ pub fn undo_last_batch(journal_path: &Path) -> io::Result<usize> {
         }
     }
 
-    journal.save_to(journal_path)?;
-
-    if restored == 0 {
-        if let Some(err) = first_error {
-            return Err(err);
-        }
+    if failed.is_empty() {
+        // Вся пачка восстановлена: только теперь убираем её из журнала.
+        journal.save_to(journal_path)?;
+        return Ok(restored);
     }
 
-    Ok(restored)
+    // Часть файлов вернуть не удалось. Оставляем именно их в журнале,
+    // чтобы Undo можно было безопасно повторить после устранения причины.
+    failed.reverse();
+    journal.batches.push(CleanupBatch {
+        timestamp: batch.timestamp,
+        items: failed,
+    });
+    journal.save_to(journal_path)?;
+
+    let failed_count = journal
+        .batches
+        .last()
+        .map(|batch| batch.items.len())
+        .unwrap_or(0);
+    let err = first_error.expect("failed items always carry an error");
+    Err(io::Error::new(
+        err.kind(),
+        format!(
+            "restored {restored} item(s), but {failed_count} item(s) remain in undo history: {err}"
+        ),
+    ))
 }
 
 fn restore_item(item: &MovedItem) -> io::Result<()> {
@@ -293,6 +344,69 @@ mod tests {
             "восстановленный файл должен получить суффикс"
         );
         assert!(!archived.exists());
+    }
+
+    #[test]
+    fn undo_keeps_failed_items_for_retry() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let desktop = root.path().join("Desktop");
+        let archive = root.path().join("Archive");
+        let journal_path = root.path().join("journal.json");
+        fs::create_dir_all(&desktop).unwrap();
+        fs::create_dir_all(&archive).unwrap();
+
+        let good_archive = archive.join("note.txt");
+        let bad_archive = archive.join("bad.txt");
+        write(&good_archive, "good");
+        write(&bad_archive, "bad");
+
+        // Родитель для bad-файла — обычный файл, поэтому восстановление
+        // упрётся в ошибку создания каталога.
+        let blocked = desktop.join("blocked");
+        write(&blocked, "not a directory");
+
+        let good = moved(&desktop.join("note.txt"), &good_archive);
+        let bad = moved(&desktop.join("blocked").join("bad.txt"), &bad_archive);
+
+        let mut journal = Journal::default();
+        journal.record_batch(vec![good, bad]);
+        journal.save_to(&journal_path).expect("save journal");
+
+        let err = undo_last_batch(&journal_path).expect_err("partial undo must report an error");
+        assert!(
+            err.to_string().contains("remain in undo history"),
+            "ошибка должна сообщать о частичном восстановлении: {err}"
+        );
+
+        assert_eq!(
+            fs::read_to_string(desktop.join("note.txt")).unwrap(),
+            "good",
+            "успешно восстановленный файл должен оказаться на месте"
+        );
+        assert!(
+            bad_archive.exists(),
+            "неудачно восстановленный файл должен остаться в архиве"
+        );
+
+        let reloaded = Journal::load_from(&journal_path).expect("load journal");
+        assert_eq!(reloaded.batches.len(), 1);
+        assert_eq!(reloaded.batches[0].items.len(), 1);
+        assert_eq!(reloaded.batches[0].items[0].to, bad_archive);
+
+        // Устраняем причину сбоя — повторный Undo должен вернуть остаток.
+        fs::remove_file(&blocked).unwrap();
+        fs::create_dir_all(&blocked).unwrap();
+
+        let restored = undo_last_batch(&journal_path).expect("retry undo");
+        assert_eq!(restored, 1);
+        assert_eq!(
+            fs::read_to_string(blocked.join("bad.txt")).unwrap(),
+            "bad"
+        );
+        assert!(!bad_archive.exists());
+
+        let reloaded = Journal::load_from(&journal_path).expect("load journal");
+        assert!(reloaded.batches.is_empty());
     }
 
     #[test]

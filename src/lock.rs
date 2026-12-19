@@ -21,8 +21,6 @@ use std::time::{Duration, Instant};
 pub const OPERATIONS_LOCK: &str = "operations.lock";
 /// Имя маркера открытого окна настроек (рядом с `config.json`).
 pub const SETTINGS_MARKER: &str = "settings.open";
-/// Блокировку, которая держится дольше этого времени, считаем зависшей.
-const STALE_LOCK_AFTER: Duration = Duration::from_secs(10 * 60);
 /// Маркер без PID считаем «только что созданным» в течение этого времени.
 const EMPTY_MARKER_GRACE: Duration = Duration::from_secs(2);
 
@@ -141,11 +139,10 @@ pub fn settings_window_open(config_path: &Path) -> bool {
 
 fn lock_is_stale(path: &Path) -> bool {
     match read_pid(path) {
-        Some(pid) => {
-            // Живой PID может быть переиспользован другим процессом,
-            // поэтому очень старую блокировку тоже считаем зависшей.
-            !pid_alive(pid) || modified_ago(path).is_some_and(|age| age > STALE_LOCK_AFTER)
-        }
+        // Живой владелец блокировки — не устаревшая, сколько бы она ни
+        // висела: долгая уборка не должна позволять второму процессу
+        // захватить лок и начать параллельные перемещения.
+        Some(pid) => !pid_alive(pid),
         // Пустой/битый лок — ждём пару секунд, затем считаем зависшим.
         None => modified_ago(path).is_some_and(|age| age > EMPTY_MARKER_GRACE),
     }
@@ -210,6 +207,31 @@ mod tests {
             .expect("acquire")
             .expect("stale lock must be reclaimed");
         drop(lock);
+    }
+
+    #[test]
+    fn live_lock_is_not_stale_even_when_old() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(OPERATIONS_LOCK);
+        fs::write(&path, std::process::id().to_string()).expect("write live lock");
+
+        // Имитируем долгую уборку: лок старше прежнего 10-минутного порога,
+        // но процесс-владелец жив.
+        let old = std::time::SystemTime::now() - Duration::from_secs(20 * 60);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open lock for mtime")
+            .set_modified(old)
+            .expect("set mtime");
+
+        assert!(
+            FileLock::acquire(&path, Duration::ZERO)
+                .expect("acquire attempt")
+                .is_none(),
+            "живой PID не должен считаться зависшим по возрасту лока"
+        );
+        assert!(path.exists(), "лок живого процесса нельзя удалять");
     }
 
     #[test]

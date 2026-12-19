@@ -29,6 +29,17 @@ pub const ERR_FOLDER_INTO_ITSELF: &str = "cannot move a folder into itself";
 /// к имени добавляется суффикс ` (2)`, ` (3)` и т.д.
 /// Возвращает итоговый путь объекта в архиве.
 pub fn move_to_archive(src: &Path, config: &Config) -> io::Result<PathBuf> {
+    let destination = destination_for(src, config)?;
+    move_path(src, &destination)?;
+    Ok(destination)
+}
+
+/// Выбирает итоговый путь в архиве, ещё ничего не перемещая.
+///
+/// Нужен движку для write-ahead записи в журнал: путь фиксируется в истории
+/// до фактического `rename`, чтобы сбой записи не оставил перемещённый файл
+/// без возможности Undo.
+pub(crate) fn destination_for(src: &Path, config: &Config) -> io::Result<PathBuf> {
     if !src.exists() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -43,6 +54,10 @@ pub fn move_to_archive(src: &Path, config: &Config) -> io::Result<PathBuf> {
         )
     })?;
 
+    // Симлинк на папку — это ссылка, а не папка: не заходим внутрь и не
+    // считаем его каталогом при выборе имени и защите от самопереноса.
+    let is_dir = fs::symlink_metadata(src)?.file_type().is_dir();
+
     let destination_dir = match config.sort_mode {
         SortMode::ByDate => config
             .archive_dir
@@ -53,7 +68,7 @@ pub fn move_to_archive(src: &Path, config: &Config) -> io::Result<PathBuf> {
 
     // Защита от переноса папки в саму себя (например, архив выбран внутри
     // переносимой папки).
-    if src.is_dir() {
+    if is_dir {
         if let (Ok(src_canon), Ok(dest_canon)) =
             (fs::canonicalize(src), fs::canonicalize(&destination_dir))
         {
@@ -66,10 +81,7 @@ pub fn move_to_archive(src: &Path, config: &Config) -> io::Result<PathBuf> {
         }
     }
 
-    let destination = unique_destination(&destination_dir, file_name, src.is_dir());
-    move_path(src, &destination)?;
-
-    Ok(destination)
+    Ok(unique_destination(&destination_dir, file_name, is_dir))
 }
 
 /// Отправляет в системную Корзину объекты архива старше `days` суток.
@@ -109,7 +121,11 @@ where
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
 
-        if path.is_dir() && (is_date_dir(&name) || is_category_dir(&name)) {
+        // `file_type()` не идёт по симлинку. Ссылка с именем `Images` или
+        // `YYYY-MM-DD` не должна открывать чужую папку и удалять её файлы.
+        let is_real_dir = entry.file_type()?.is_dir();
+
+        if is_real_dir && (is_date_dir(&name) || is_category_dir(&name)) {
             for child in fs::read_dir(&path)? {
                 let child = child?;
                 let child_path = child.path();
@@ -153,7 +169,12 @@ fn is_dir_empty(path: &Path) -> io::Result<bool> {
 
 /// Категория архива для объекта: папки всегда попадают в `Other`.
 fn category_for(path: &Path) -> &'static str {
-    if path.is_dir() {
+    // Симлинк на папку не считается папкой: его безопасно кладём по
+    // расширению, не заходя внутрь цели.
+    if fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_dir())
+        .unwrap_or(false)
+    {
         return "Other";
     }
 
@@ -223,7 +244,40 @@ pub(crate) fn move_path(src: &Path, destination: &Path) -> io::Result<()> {
 }
 
 fn copy_recursive(src: &Path, destination: &Path) -> io::Result<()> {
-    if src.is_dir() {
+    let metadata = fs::symlink_metadata(src)?;
+    let file_type = metadata.file_type();
+
+    if file_type.is_symlink() {
+        // Симлинк переносим как ссылку, не заходя в её цель. Иначе копирование
+        // на другой диск вытащило бы наружу содержимое чужой папки.
+        let target = fs::read_link(src)?;
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target, destination)
+        }
+
+        #[cfg(windows)]
+        {
+            let _ = target;
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to copy symlink across devices without following it: {}",
+                    src.display()
+                ),
+            ))
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = target;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("symlinks are not supported: {}", src.display()),
+            ))
+        }
+    } else if file_type.is_dir() {
         fs::create_dir_all(destination)?;
         for entry in fs::read_dir(src)? {
             let entry = entry?;
@@ -265,7 +319,9 @@ fn copy_file_verified(src: &Path, destination: &Path) -> io::Result<()> {
 }
 
 fn remove_path(path: &Path) -> io::Result<()> {
-    if path.is_dir() {
+    // Не идём по симлинку: удаляется сама ссылка, а не её цель.
+    let file_type = fs::symlink_metadata(path)?.file_type();
+    if file_type.is_dir() {
         fs::remove_dir_all(path)
     } else {
         fs::remove_file(path)
@@ -447,6 +503,97 @@ mod tests {
         assert!(src.exists(), "исходник нельзя удалять при неуспешной копии");
         assert_eq!(fs::read_to_string(&src).unwrap(), "important");
         assert!(!err.to_string().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cross_device_copy_preserves_file_and_directory_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().expect("temp dir");
+        let src = root.path().join("src");
+        let dst = root.path().join("dst");
+        let outside = root.path().join("outside");
+        write(&src.join("real.txt"), "real");
+        write(&outside.join("precious.txt"), "keep");
+
+        symlink(&outside, src.join("linked-dir")).unwrap();
+        symlink(src.join("real.txt"), src.join("linked-file")).unwrap();
+
+        copy_recursive(&src, &dst).expect("copy tree");
+
+        assert_eq!(fs::read_to_string(dst.join("real.txt")).unwrap(), "real");
+
+        let dir_link = fs::symlink_metadata(dst.join("linked-dir")).expect("dir link metadata");
+        assert!(
+            dir_link.file_type().is_symlink(),
+            "симлинк на папку должен остаться ссылкой, а не копией цели"
+        );
+        assert_eq!(fs::read_link(dst.join("linked-dir")).unwrap(), outside);
+
+        let file_link = fs::symlink_metadata(dst.join("linked-file")).expect("file link metadata");
+        assert!(
+            file_link.file_type().is_symlink(),
+            "симлинк на файл должен остаться ссылкой"
+        );
+        assert_eq!(
+            fs::read_link(dst.join("linked-file")).unwrap(),
+            src.join("real.txt")
+        );
+
+        assert!(
+            outside.join("precious.txt").exists(),
+            "содержимое внешней папки не должно затрагиваться"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_archive_does_not_follow_directory_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().expect("temp dir");
+        let archive = root.path().join("archive");
+        let outside = root.path().join("outside");
+        let precious = outside.join("precious.txt");
+        write(&precious, "keep");
+        fs::create_dir_all(&archive).unwrap();
+
+        // Ссылка с именем категории раньше считалась настоящей папкой,
+        // очистка заходила внутрь и удаляла чужие файлы.
+        symlink(&outside, archive.join("Images")).unwrap();
+
+        let old_time = SystemTime::now() - Duration::from_secs(10 * 86_400);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&precious)
+            .unwrap()
+            .set_modified(old_time)
+            .expect("set mtime");
+
+        let removed = cleanup_expired_archive_with(&archive, 7, |path| {
+            let file_type = fs::symlink_metadata(path)?.file_type();
+            if file_type.is_dir() {
+                fs::remove_dir_all(path)
+            } else {
+                fs::remove_file(path)
+            }
+        })
+        .expect("cleanup must not fail on the symlink");
+
+        assert!(
+            precious.exists(),
+            "файл вне архива не должен удаляться через симлинк"
+        );
+        assert!(
+            outside.exists(),
+            "целевая папка симлинка должна остаться нетронутой"
+        );
+        assert!(
+            archive.join("Images").symlink_metadata().is_ok(),
+            "сам симлинк не должен восприниматься как папка архива"
+        );
+        assert!(removed <= 1, "внутрь симлинка заходить нельзя");
     }
 
     #[cfg(unix)]
