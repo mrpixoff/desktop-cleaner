@@ -15,7 +15,26 @@ use std::time::Duration;
 fn main() {
     if let Err(err) = run() {
         eprintln!("desktop_cleaner: {err}");
+        show_fatal_alert(&err.to_string());
         std::process::exit(1);
+    }
+}
+
+/// Показывает пользователю критическую ошибку запуска (например, если
+/// Рабочий стол не удалось определить или он недоступен).
+fn show_fatal_alert(message: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let escaped = message.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            "display alert \"Desktop Cleaner\" message \"{escaped}\" as critical"
+        );
+        let _ = Command::new("osascript").args(["-e", &script]).status();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = message;
     }
 }
 
@@ -28,9 +47,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config_path = data_dir.join("config.json");
     let journal_path = data_dir.join("journal.json");
     let pid_path = data_dir.join("app.pid");
-    let desktop_dir = desktop_cleaner::config::resolve_desktop_dir()
-        .or_else(dirs::home_dir)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no home directory"))?;
+    // Рабочий стол нельзя подменять домашней папкой: если путь не удалось
+    // определить или папка недоступна, останавливаем уборку и показываем
+    // пользователю ошибку.
+    let desktop_dir = desktop_cleaner::config::resolve_desktop_dir().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            desktop_cleaner::config::ERR_DESKTOP_UNAVAILABLE,
+        )
+    })?;
+    desktop_cleaner::config::validate_desktop_dir(&desktop_dir)?;
 
     // Дочерний процесс: только окно настроек, без менюбара.
     let args: Vec<String> = std::env::args().skip(1).collect();

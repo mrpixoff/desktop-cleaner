@@ -1,12 +1,16 @@
 //! Движок очистки: разовый проход и фоновое наблюдение за рабочим столом.
 
-use crate::archive::{cleanup_expired_archive, destination_for, move_path};
+use crate::archive::{
+    cleanup_expired_archive, destination_for, is_partial_source_error, move_path,
+    validate_archive_dir,
+};
 use crate::classify::should_archive;
 use crate::config::{Config, Timer};
 use crate::journal::{Journal, MovedItem};
 use crate::lock::{operations_lock_path, settings_window_open, FileLock};
 use chrono::Local;
 use notify::{RecursiveMode, Watcher};
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -15,8 +19,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-/// Ошибка «архив совпадает с Рабочим столом».
-pub const ERR_ARCHIVE_IS_DESKTOP: &str = "the archive folder must not be the Desktop";
+// Реэкспорт для существующих импортов из UI.
+pub use crate::archive::ERR_ARCHIVE_IS_DESKTOP;
 /// Сколько ждать освобождения лока уборки/Undo.
 const OPERATION_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -91,7 +95,7 @@ pub fn start_watcher(
         && !settings_window_open(&config_path)
     {
         run_and_log(&desktop_dir, &config, &journal_path);
-        cleanup_archive_if_due(&config, &mut last_archive_cleanup, true);
+        cleanup_archive_if_due(&desktop_dir, &config, &journal_path, &mut last_archive_cleanup, true);
         drain_events(&receiver);
     }
 
@@ -124,7 +128,7 @@ pub fn start_watcher(
                         ) {
                             eprintln!("desktop_cleaner: уборка после сна не удалась: {err}");
                         }
-                        cleanup_archive_if_due(&config, &mut last_archive_cleanup, true);
+                        cleanup_archive_if_due(&desktop_dir, &config, &journal_path, &mut last_archive_cleanup, true);
                         last_poll = Instant::now();
                     }
                     Timer::Daily(_) => {
@@ -162,7 +166,7 @@ pub fn start_watcher(
         }
 
         // Раз в час проверяем срок хранения архива независимо от таймера уборки.
-        cleanup_archive_if_due(&config, &mut last_archive_cleanup, false);
+        cleanup_archive_if_due(&desktop_dir, &config, &journal_path, &mut last_archive_cleanup, false);
 
         match config.timer.clone() {
             Timer::Immediate => {
@@ -176,7 +180,7 @@ pub fn start_watcher(
                         && !settings_window_open(&config_path)
                     {
                         run_and_log(&desktop_dir, &config, &journal_path);
-                        cleanup_archive_if_due(&config, &mut last_archive_cleanup, true);
+                        cleanup_archive_if_due(&desktop_dir, &config, &journal_path, &mut last_archive_cleanup, true);
                     }
 
                     // События от собственных перемещений не должны запускать новый проход.
@@ -204,7 +208,7 @@ pub fn start_watcher(
                         ) {
                             eprintln!("desktop_cleaner: уборка по таймеру не удалась: {err}");
                         }
-                        cleanup_archive_if_due(&config, &mut last_archive_cleanup, true);
+                        cleanup_archive_if_due(&desktop_dir, &config, &journal_path, &mut last_archive_cleanup, true);
                     }
                 }
             }
@@ -229,7 +233,7 @@ pub fn start_watcher(
                         if daily_due(now, schedule, last_daily_date.as_deref()) {
                             last_daily_date = Some(today);
                             run_and_log(&desktop_dir, &config, &journal_path);
-                            cleanup_archive_if_due(&config, &mut last_archive_cleanup, true);
+                            cleanup_archive_if_due(&desktop_dir, &config, &journal_path, &mut last_archive_cleanup, true);
                         }
                     }
                 }
@@ -260,16 +264,16 @@ fn run_cleanup_filtered(
         ));
     };
 
-    if same_directory(desktop_dir, &config.archive_dir) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            ERR_ARCHIVE_IS_DESKTOP,
-        ));
-    }
+    // Единая строгая проверка пути архива: нельзя Desktop, его родителей,
+    // корень диска и системные директории.
+    validate_archive_dir(desktop_dir, &config.archive_dir)?;
 
     let archive_identity = fs::canonicalize(&config.archive_dir).ok();
     let mut journal = Journal::load_from(journal_path)?;
-    let mut batch_started = false;
+    // Метка текущей пачки этого запуска. Если первый файл исчез и пустая
+    // пачка была удалена, следующая запись обязана открыть новую пачку, а не
+    // приклеиться к предыдущей исторической.
+    let mut current_batch: Option<String> = None;
     let mut count = 0usize;
 
     for entry in fs::read_dir(desktop_dir)? {
@@ -298,27 +302,42 @@ fn run_cleanup_filtered(
             }
         }
 
-        let destination = match destination_for(&path, config) {
-            Ok(destination) => destination,
-            // Объект исчез между чтением каталога и переносом — не ошибка.
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err),
-        };
+        let mut attempts = 0u32;
+        loop {
+            let destination = match destination_for(&path, config) {
+                Ok(destination) => destination,
+                // Объект исчез между чтением каталога и переносом — не ошибка.
+                Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+                Err(err) => return Err(err),
+            };
 
-        // Write-ahead: фиксируем перемещение в журнале ДО переноса.
-        // Если запись не удалась, файл остаётся на месте и не теряется
-        // из истории Undo.
-        if !batch_started {
-            journal.begin_batch();
-            batch_started = true;
-        }
+            // Write-ahead: фиксируем перемещение в журнале ДО переноса.
+            // Если запись не удалась, файл остаётся на месте и не теряется
+            // из истории Undo.
+            ensure_current_batch(&mut journal, &mut current_batch);
 
-        let mut save = |journal: &Journal| journal.save_to(journal_path);
-        match record_and_move(&mut journal, &path, &destination, &mut save) {
-            Ok(()) => count += 1,
-            // Файл исчез после записи в журнал — не ошибка.
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
+            let mut save = |journal: &Journal| journal.save_to(journal_path);
+            match record_and_move(
+                &mut journal,
+                &path,
+                &destination,
+                &mut save,
+                &mut |from, to| move_path(from, to),
+            ) {
+                Ok(()) => {
+                    count += 1;
+                    break;
+                }
+                // Файл исчез после записи в журнал — не ошибка.
+                Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+                // Путь заняли между подбором имени и `rename` — выбираем
+                // следующий свободный суффикс и пробуем снова.
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempts < 1000 => {
+                    attempts += 1;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
         }
     }
 
@@ -352,14 +371,16 @@ fn is_real_desktop(desktop_dir: &Path) -> bool {
 /// `save` вынесен параметром, чтобы тест мог смоделировать сбой записи и
 /// убедиться, что файл остаётся на месте. Если запись не удалась, элемент
 /// убирается из in-memory пачки и перенос не выполняется.
-fn record_and_move<F>(
+fn record_and_move<F, M>(
     journal: &mut Journal,
     from: &Path,
     to: &Path,
     save: &mut F,
+    mv: &mut M,
 ) -> io::Result<()>
 where
     F: FnMut(&Journal) -> io::Result<()>,
+    M: FnMut(&Path, &Path) -> io::Result<()>,
 {
     journal.push_last_item(MovedItem {
         from: from.to_path_buf(),
@@ -371,8 +392,15 @@ where
         return Err(err);
     }
 
-    match move_path(from, to) {
+    match mv(from, to) {
         Ok(()) => Ok(()),
+        // Кросс-томное копирование уже создало объект в архиве, но исходник
+        // удалился не полностью. Запись в журнале сохраняем, чтобы файл в
+        // архиве не остался без Undo.
+        Err(err) if is_partial_source_error(&err) => {
+            eprintln!("desktop_cleaner: {err}");
+            Ok(())
+        }
         Err(err) => {
             // Перенос не состоялся: не оставляем «висячую» запись в истории.
             journal.pop_last_item();
@@ -382,6 +410,21 @@ where
     }
 }
 
+/// Гарантирует, что в журнале есть текущая пачка этого запуска.
+///
+/// Если первый файл исчез до переноса и пустая пачка была удалена,
+/// `last_batch_timestamp` перестаёт совпадать с меткой текущей пачки —
+/// значит, следующая запись должна открыть новую пачку, а не дописать файл
+/// в предыдущую историческую.
+fn ensure_current_batch(journal: &mut Journal, current_batch: &mut Option<String>) {
+    let last = journal.last_batch_timestamp().map(str::to_owned);
+    if current_batch.is_none() || current_batch.as_deref() != last.as_deref() {
+        journal.begin_batch();
+        *current_batch = journal.last_batch_timestamp().map(str::to_owned);
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn same_directory(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
@@ -420,8 +463,40 @@ fn file_age(entry: &fs::DirEntry) -> Option<Duration> {
     SystemTime::now().duration_since(newest).ok()
 }
 
+/// Собирает время попадания объектов в архив из журнала.
+///
+/// Ключ — путь назначения (`to`), значение — отметка времени пачки. Для
+/// существующих объектов дополнительно кладётся канонический путь.
+fn archive_entry_times(journal: &Journal) -> HashMap<PathBuf, SystemTime> {
+    let mut times = HashMap::new();
+    for batch in &journal.batches {
+        let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(&batch.timestamp) else {
+            continue;
+        };
+        let seconds = parsed.timestamp();
+        if seconds < 0 {
+            continue;
+        }
+        let time = SystemTime::UNIX_EPOCH
+            + Duration::new(seconds as u64, parsed.timestamp_subsec_nanos());
+        for item in &batch.items {
+            times.entry(item.to.clone()).or_insert(time);
+            if let Ok(canonical) = fs::canonicalize(&item.to) {
+                times.entry(canonical).or_insert(time);
+            }
+        }
+    }
+    times
+}
+
 /// Отправляет устаревшие объекты архива в Корзину, если включено автоудаление.
-fn cleanup_archive_if_due(config: &Config, last_run: &mut Instant, force: bool) {
+fn cleanup_archive_if_due(
+    desktop_dir: &Path,
+    config: &Config,
+    journal_path: &Path,
+    last_run: &mut Instant,
+    force: bool,
+) {
     if !config.enabled {
         return;
     }
@@ -434,9 +509,37 @@ fn cleanup_archive_if_due(config: &Config, last_run: &mut Instant, force: bool) 
         return;
     }
 
+    // Перед очисткой архива проверяем путь той же строгой проверкой, что и
+    // перед уборкой: испорченный конфиг не должен привести к удалению файлов
+    // из домашней/системной папки.
+    if let Err(err) = validate_archive_dir(desktop_dir, &config.archive_dir) {
+        eprintln!("desktop_cleaner: автоочистка архива пропущена: {err}");
+        *last_run = Instant::now();
+        return;
+    }
+
+    // Очистка архива выполняется под той же блокировкой операций, что и
+    // уборка/Undo. Если сейчас идёт другая операция — попробуем позже.
+    match FileLock::acquire(&operations_lock_path(journal_path), Duration::ZERO) {
+        Ok(Some(_lock)) => {}
+        Ok(None) => return,
+        Err(err) => {
+            eprintln!("desktop_cleaner: не удалось взять лок для очистки архива: {err}");
+            return;
+        }
+    }
+
+    let archived_at = match Journal::load_from(journal_path) {
+        Ok(journal) => archive_entry_times(&journal),
+        Err(err) => {
+            eprintln!("desktop_cleaner: не удалось прочитать журнал для очистки архива: {err}");
+            HashMap::new()
+        }
+    };
+
     *last_run = Instant::now();
 
-    match cleanup_expired_archive(&config.archive_dir, days) {
+    match cleanup_expired_archive(&config.archive_dir, days, &archived_at) {
         Ok(0) => {}
         Ok(count) => {
             eprintln!("desktop_cleaner: отправлено в Корзину из архива: {count}");
@@ -747,8 +850,15 @@ mod tests {
             save_calls += 1;
             Err(io::Error::other("disk full"))
         };
-        let err = record_and_move(&mut journal, &source, &destination, &mut failing_save)
-            .expect_err("сбой записи журнала должен вернуть ошибку");
+        let mut mover = |from: &Path, to: &Path| move_path(from, to);
+        let err = record_and_move(
+            &mut journal,
+            &source,
+            &destination,
+            &mut failing_save,
+            &mut mover,
+        )
+        .expect_err("сбой записи журнала должен вернуть ошибку");
 
         assert!(err.to_string().contains("disk full"));
         assert_eq!(save_calls, 1, "журнал должен пытаться сохраниться до переноса");
@@ -765,7 +875,14 @@ mod tests {
         // После исчезновения причины сбоя повторный проход сохраняет запись
         // и только потом переносит файл.
         let mut save = |journal: &Journal| journal.save_to(&journal_path);
-        record_and_move(&mut journal, &source, &destination, &mut save).expect("retry move");
+        record_and_move(
+            &mut journal,
+            &source,
+            &destination,
+            &mut save,
+            &mut mover,
+        )
+        .expect("retry move");
 
         assert!(!source.exists());
         assert!(destination.exists());
@@ -876,5 +993,181 @@ mod tests {
             start + Duration::from_secs(60),
             start
         ));
+    }
+
+    #[test]
+    fn archive_parent_of_desktop_is_rejected_before_cleanup() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let desktop = root.path().join("Desktop");
+        let journal_path = root.path().join("journal.json");
+        write(&desktop.join("note.txt"), "note");
+
+        // Родительская папка Рабочего стола (здесь — корень tempdir) не может
+        // быть архивом, иначе очистка затронет файлы вне Рабочего стола.
+        let cfg = config(root.path().to_path_buf(), CleanMode::OnlyFolders);
+        let err = run_cleanup_once(&desktop, &cfg, &journal_path)
+            .expect_err("родитель Рабочего стола не должен быть архивом");
+
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            err.to_string(),
+            crate::archive::ERR_ARCHIVE_IS_DESKTOP_PARENT
+        );
+        assert!(desktop.join("note.txt").exists());
+    }
+
+    #[test]
+    fn archive_expiration_waits_for_operations_lock() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let desktop = root.path().join("Desktop");
+        let archive = root.path().join("Archive");
+        let journal_path = root.path().join("journal.json");
+        fs::create_dir_all(&desktop).unwrap();
+
+        let archived = archive.join("Images").join("old.png");
+        write(&archived, "old");
+        let old = SystemTime::now() - Duration::from_secs(10 * 86_400);
+        fs::File::open(&archived)
+            .unwrap()
+            .set_modified(old)
+            .expect("set mtime");
+
+        let mut journal = Journal::default();
+        journal.batches.push(crate::journal::CleanupBatch {
+            timestamp: (Local::now() - chrono::Duration::days(10)).to_rfc3339(),
+            items: vec![MovedItem {
+                from: desktop.join("old.png"),
+                to: archived.clone(),
+            }],
+        });
+        journal.save_to(&journal_path).unwrap();
+
+        let lock_path = operations_lock_path(&journal_path);
+        let _lock = FileLock::acquire(&lock_path, Duration::ZERO)
+            .expect("acquire lock")
+            .expect("lock must be free");
+
+        let mut cfg = config(archive.clone(), CleanMode::Nothing);
+        cfg.auto_delete_days = Some(7);
+        let mut last_run = Instant::now();
+        cleanup_archive_if_due(&desktop, &cfg, &journal_path, &mut last_run, true);
+
+        assert!(
+            archived.exists(),
+            "пока лок операций занят, очистка архива не должна запускаться"
+        );
+    }
+
+    #[test]
+    fn old_file_archived_now_is_not_expired_immediately() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let desktop = root.path().join("Desktop");
+        let archive = root.path().join("Archive");
+        let journal_path = root.path().join("journal.json");
+
+        let old = desktop.join("old.txt");
+        write(&old, "old document");
+        set_file_age(&old, Duration::from_secs(30 * 86_400));
+
+        let cfg = config(archive.clone(), CleanMode::OnlyFolders);
+        let count = run_cleanup_once(&desktop, &cfg, &journal_path).expect("cleanup");
+        assert_eq!(count, 1);
+
+        let archived = archive.join("Documents").join("old.txt");
+        assert!(archived.exists());
+
+        let journal = Journal::load_from(&journal_path).expect("journal");
+        let archived_at = archive_entry_times(&journal);
+        assert!(
+            archived_at.contains_key(&archived),
+            "время попадания в архив должно браться из журнала"
+        );
+
+        let removed = crate::archive::cleanup_expired_archive_with(
+            &archive,
+            7,
+            &archived_at,
+            |path| {
+                let file_type = fs::symlink_metadata(path)?.file_type();
+                if file_type.is_dir() {
+                    fs::remove_dir_all(path)
+                } else {
+                    fs::remove_file(path)
+                }
+            },
+        )
+        .expect("cleanup archive");
+
+        assert_eq!(removed, 0, "свежая архивация не должна удаляться по старому mtime");
+        assert!(
+            archived.exists(),
+            "старый документ должен оставаться в архиве весь срок хранения"
+        );
+    }
+
+    #[test]
+    fn vanished_first_file_does_not_join_next_file_to_old_batch() {
+        let desktop = Path::new("/desktop");
+        let old_batch_item = MovedItem {
+            from: desktop.join("ancient.txt"),
+            to: PathBuf::from("/archive/ancient.txt"),
+        };
+
+        let mut journal = Journal::default();
+        journal.record_batch(vec![old_batch_item.clone()]);
+
+        // Первый файл нового запуска: открываем пачку, пишем и удаляем
+        // элемент, как будто файл исчез до переноса. Пустая пачка исчезает.
+        let mut current_batch: Option<String> = None;
+        ensure_current_batch(&mut journal, &mut current_batch);
+        journal.push_last_item(MovedItem {
+            from: desktop.join("vanished.txt"),
+            to: PathBuf::from("/archive/vanished.txt"),
+        });
+        journal.pop_last_item();
+        assert_eq!(journal.batches.len(), 1, "пустая пачка должна быть удалена");
+
+        // Следующий файл должен открыть новую пачку, а не дополнить старую.
+        ensure_current_batch(&mut journal, &mut current_batch);
+        journal.push_last_item(MovedItem {
+            from: desktop.join("next.txt"),
+            to: PathBuf::from("/archive/next.txt"),
+        });
+
+        assert_eq!(journal.batches.len(), 2);
+        assert_eq!(journal.batches[0].items, vec![old_batch_item]);
+        assert_eq!(journal.batches[1].items.len(), 1);
+        assert_eq!(
+            journal.batches[1].items[0].from,
+            desktop.join("next.txt")
+        );
+    }
+
+    #[test]
+    fn partial_source_removal_keeps_journal_record() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let journal_path = root.path().join("journal.json");
+        let from = root.path().join("Desktop").join("project");
+        let to = root.path().join("Archive").join("Other").join("project");
+
+        let mut journal = Journal::default();
+        journal.begin_batch();
+
+        let mut save = |journal: &Journal| journal.save_to(&journal_path);
+        let mut mover = |_from: &Path, _to: &Path| -> io::Result<()> {
+            Err(io::Error::other(format!(
+                "{}: source dir partially deleted",
+                crate::archive::ERR_SOURCE_PARTIALLY_REMOVED
+            )))
+        };
+
+        record_and_move(&mut journal, &from, &to, &mut save, &mut mover)
+            .expect("копия уже в архиве, ошибка удаления исходника не должна терять запись");
+
+        let loaded = Journal::load_from(&journal_path).expect("load journal");
+        assert_eq!(loaded.batches.len(), 1);
+        assert_eq!(loaded.batches[0].items.len(), 1, "запись должна остаться для Undo");
+        assert_eq!(loaded.batches[0].items[0].from, from);
+        assert_eq!(loaded.batches[0].items[0].to, to);
     }
 }

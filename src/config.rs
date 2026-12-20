@@ -154,11 +154,42 @@ pub fn default_archive_dir() -> PathBuf {
     default_archive_dir_for(detect_system_language())
 }
 
+/// Ошибка «папка Рабочего стола недоступна».
+pub const ERR_DESKTOP_UNAVAILABLE: &str = "the Desktop folder is unavailable";
+
+/// Проверяет, что Рабочий стол существует, является каталогом и доступен
+/// для чтения. Ни при каких условиях не подменяет его домашней папкой.
+pub fn validate_desktop_dir(path: &Path) -> io::Result<()> {
+    let metadata = fs::metadata(path).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("{ERR_DESKTOP_UNAVAILABLE}: {} ({err})", path.display()),
+        )
+    })?;
+    if !metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{ERR_DESKTOP_UNAVAILABLE}: {} is not a directory", path.display()),
+        ));
+    }
+
+    // Открываем каталог, чтобы убедиться, что он действительно читается,
+    // а не только присутствует в файловой системе.
+    fs::read_dir(path).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("{ERR_DESKTOP_UNAVAILABLE}: {} ({err})", path.display()),
+        )
+    })?;
+    Ok(())
+}
+
 /// Папка Рабочего стола с учётом iCloud Drive.
 ///
 /// `dirs::desktop_dir()` всегда возвращает `$HOME/Desktop`. Если папка
 /// отсутствует (например, Desktop вынесен в iCloud), пробуем стандартный
-/// путь iCloud, а затем домашнюю папку.
+/// путь iCloud, а затем `$HOME/Desktop`. Домашняя папка вместо Рабочего
+/// стола никогда не подставляется.
 pub fn resolve_desktop_dir() -> Option<PathBuf> {
     if let Some(desktop) = dirs::desktop_dir() {
         if desktop.exists() {
@@ -677,6 +708,27 @@ mod tests {
             enabled_only,
             "com.local.desktopcleaner"
         ));
+    }
+
+    #[test]
+    fn unavailable_desktop_dir_is_rejected() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let missing = root.path().join("missing-desktop");
+
+        let err = validate_desktop_dir(&missing).expect_err("missing Desktop must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(
+            err.to_string().contains(ERR_DESKTOP_UNAVAILABLE),
+            "ошибка должна явно говорить о недоступном Рабочем столе: {err}"
+        );
+
+        let file = root.path().join("not-a-directory");
+        fs::write(&file, "x").unwrap();
+        let err = validate_desktop_dir(&file).expect_err("file is not a Desktop");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains(ERR_DESKTOP_UNAVAILABLE));
+
+        validate_desktop_dir(root.path()).expect("existing readable directory is valid");
     }
 
     #[test]

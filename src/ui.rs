@@ -1,12 +1,16 @@
 //! Менюбар macOS и компактное окно настроек в стиле Vorssaint.
 
-use crate::archive::{ERR_FOLDER_INTO_ITSELF, ERR_NO_FILE_NAME, ERR_SOURCE_MISSING};
+use crate::archive::{
+    validate_archive_dir, ERR_ARCHIVE_IS_DESKTOP, ERR_ARCHIVE_IS_DESKTOP_PARENT,
+    ERR_ARCHIVE_IS_ROOT, ERR_ARCHIVE_IS_SYSTEM_DIR, ERR_FOLDER_INTO_ITSELF, ERR_NO_FILE_NAME,
+    ERR_SOURCE_MISSING,
+};
 use crate::config::{
     default_archive_dir_for, default_screenshot_prefixes, launch_agent_status,
     legacy_default_screenshot_prefixes, sync_launch_agent, CleanMode, Config, Language, SortMode,
     Timer,
 };
-use crate::engine::{run_cleanup_once, ERR_ARCHIVE_IS_DESKTOP};
+use crate::engine::run_cleanup_once;
 use crate::journal::undo_last_batch;
 use crate::lock::{settings_marker_path, SettingsPresence};
 use eframe::egui::{
@@ -227,6 +231,18 @@ fn localized_error(language: Language, err: &str) -> String {
 
     if err == ERR_ARCHIVE_IS_DESKTOP {
         return "папка архива не должна совпадать с Рабочим столом".to_string();
+    }
+
+    if err == ERR_ARCHIVE_IS_DESKTOP_PARENT {
+        return "папка архива не должна быть родительской папкой Рабочего стола".to_string();
+    }
+
+    if err == ERR_ARCHIVE_IS_ROOT {
+        return "папка архива не должна быть корнем файловой системы".to_string();
+    }
+
+    if err == ERR_ARCHIVE_IS_SYSTEM_DIR {
+        return "папка архива не должна быть системной директорией".to_string();
     }
 
     if let Some(path) = err.strip_prefix(&format!("{ERR_FOLDER_INTO_ITSELF}: ")) {
@@ -502,6 +518,10 @@ impl SettingsApp {
         } else {
             PathBuf::from(expand_tilde(archive_text))
         };
+
+        // Та же строгая проверка, что перед уборкой и автоочисткой архива.
+        validate_archive_dir(&self.desktop_dir, &archive_dir)
+            .map_err(|err| localized_error(self.language, &err.to_string()))?;
 
         Ok(Config {
             enabled: self.enabled,

@@ -2,10 +2,11 @@
 
 use crate::config::{Config, SortMode};
 use chrono::Local;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "heic", "gif"];
@@ -19,6 +20,167 @@ pub const ERR_SOURCE_MISSING: &str = "path does not exist";
 pub const ERR_NO_FILE_NAME: &str = "path has no file name";
 /// Ошибка «папку нельзя переместить внутрь себя» (начало сообщения).
 pub const ERR_FOLDER_INTO_ITSELF: &str = "cannot move a folder into itself";
+/// Ошибка «архив совпадает с Рабочим столом».
+pub const ERR_ARCHIVE_IS_DESKTOP: &str = "the archive folder must not be the Desktop";
+/// Ошибка «архив — родительская папка Рабочего стола».
+pub const ERR_ARCHIVE_IS_DESKTOP_PARENT: &str =
+    "the archive folder must not be a parent of the Desktop";
+/// Ошибка «архив — корень файловой системы».
+pub const ERR_ARCHIVE_IS_ROOT: &str = "the archive folder must not be a filesystem root";
+/// Ошибка «архив — системная директория».
+pub const ERR_ARCHIVE_IS_SYSTEM_DIR: &str =
+    "the archive folder must not be a system directory";
+/// Копия при кросс-томном переносе создана, но исходник удалить полностью
+/// не удалось. Запись в журнале в этом случае сохраняется.
+pub const ERR_SOURCE_PARTIALLY_REMOVED: &str =
+    "source could not be fully removed after copy";
+
+/// Возвращает `true`, если ошибка означает, что объект уже скопирован в
+/// архив и потерян не должен (запись журнала нужно оставить).
+pub(crate) fn is_partial_source_error(err: &io::Error) -> bool {
+    err.to_string().starts_with(ERR_SOURCE_PARTIALLY_REMOVED)
+}
+
+/// Единая строгая проверка пути архива.
+///
+/// Архив нельзя указывать:
+/// * равным Рабочему столу;
+/// * родительской папкой Рабочего стола (включая домашнюю и корень);
+/// * корнем файловой системы;
+/// * системной директорией.
+///
+/// Вызывается из UI, перед уборкой и перед автоочисткой архива.
+pub fn validate_archive_dir(desktop_dir: &Path, archive_dir: &Path) -> io::Result<()> {
+    let desktop = canonical_or_lexical(desktop_dir);
+    let archive = canonical_or_lexical(archive_dir);
+
+    if archive == desktop {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, ERR_ARCHIVE_IS_DESKTOP));
+    }
+
+    // Архив не может быть предком Рабочего стола: иначе уборка и очистка
+    // архива затронут родительские папки и файлы вне Рабочего стола.
+    if desktop.starts_with(&archive) {
+        let message = if archive.parent().is_none() {
+            ERR_ARCHIVE_IS_ROOT
+        } else {
+            ERR_ARCHIVE_IS_DESKTOP_PARENT
+        };
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+    }
+
+    if archive.parent().is_none() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, ERR_ARCHIVE_IS_ROOT));
+    }
+
+    if is_system_dir(&archive) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            ERR_ARCHIVE_IS_SYSTEM_DIR,
+        ));
+    }
+
+    Ok(())
+}
+
+fn canonical_or_lexical(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| lexical_absolute(path))
+}
+
+fn lexical_absolute(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    normalized
+}
+
+#[cfg(target_os = "macos")]
+fn is_system_dir(path: &Path) -> bool {
+    // Точное совпадение с системными папками, включая /var, /tmp и /private:
+    // запрещаем выбирать их самими архивом, но разрешаем подпапки вроде
+    // /private/var/folders/... (там живут временные каталоги и тесты).
+    const EXACT: &[&str] = &[
+        "/System",
+        "/Library",
+        "/Applications",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/etc",
+        "/private",
+        "/private/etc",
+        "/private/var",
+        "/private/tmp",
+        "/var",
+        "/tmp",
+        "/dev",
+    ];
+    const PREFIXES: &[&str] = &[
+        "/System",
+        "/Library",
+        "/Applications",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/etc",
+        "/private/etc",
+        "/dev",
+    ];
+
+    let text = path.to_string_lossy();
+    if EXACT.iter().any(|dir| text == *dir) {
+        return true;
+    }
+    PREFIXES
+        .iter()
+        .any(|dir| text == *dir || text.starts_with(&format!("{dir}/")))
+}
+
+#[cfg(windows)]
+fn is_system_dir(path: &Path) -> bool {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(windir) = std::env::var_os("SystemRoot") {
+        roots.push(PathBuf::from(windir));
+    }
+    for key in ["ProgramFiles", "ProgramFiles(x86)", "ProgramData"] {
+        if let Some(dir) = std::env::var_os(key) {
+            roots.push(PathBuf::from(dir));
+        }
+    }
+
+    roots
+        .iter()
+        .map(|root| canonical_or_lexical(root))
+        .any(|root| path == root || path.starts_with(&root))
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn is_system_dir(path: &Path) -> bool {
+    const EXACT: &[&str] = &["/var", "/tmp", "/run"];
+    const PREFIXES: &[&str] = &["/usr", "/bin", "/sbin", "/etc", "/lib", "/boot", "/dev", "/proc", "/sys"];
+    if EXACT.iter().any(|dir| path == Path::new(dir)) {
+        return true;
+    }
+    PREFIXES
+        .iter()
+        .any(|dir| path == Path::new(dir) || path.starts_with(dir))
+}
 
 /// Перемещает `src` в архив, согласно настройкам [`Config`].
 ///
@@ -29,9 +191,21 @@ pub const ERR_FOLDER_INTO_ITSELF: &str = "cannot move a folder into itself";
 /// к имени добавляется суффикс ` (2)`, ` (3)` и т.д.
 /// Возвращает итоговый путь объекта в архиве.
 pub fn move_to_archive(src: &Path, config: &Config) -> io::Result<PathBuf> {
-    let destination = destination_for(src, config)?;
-    move_path(src, &destination)?;
-    Ok(destination)
+    // Подбор свободного суффикса и сама замена атомарны только вместе:
+    // между проверкой имени и `rename` другой процесс может занять путь.
+    // При `EEXIST` выбираем следующее свободное имя и пробуем снова.
+    let mut attempts = 0u32;
+    loop {
+        let destination = destination_for(src, config)?;
+        match move_path(src, &destination) {
+            Ok(()) => return Ok(destination),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempts < 1000 => {
+                attempts += 1;
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// Выбирает итоговый путь в архиве, ещё ничего не перемещая.
@@ -90,15 +264,20 @@ pub(crate) fn destination_for(src: &Path, config: &Config) -> io::Result<PathBuf
 /// содержимое подпапок дат (`YYYY-MM-DD`) и категорий
 /// (`Images`, `Documents`, `Archives`, `Other`). Опустевшие подпапки дат
 /// удаляются. Возвращает количество объектов, отправленных в Корзину.
-pub fn cleanup_expired_archive(archive_dir: &Path, days: u32) -> io::Result<usize> {
-    cleanup_expired_archive_with(archive_dir, days, |path| {
+pub fn cleanup_expired_archive(
+    archive_dir: &Path,
+    days: u32,
+    archived_at: &HashMap<PathBuf, SystemTime>,
+) -> io::Result<usize> {
+    cleanup_expired_archive_with(archive_dir, days, archived_at, |path| {
         trash::delete(path).map_err(|err| io::Error::other(err.to_string()))
     })
 }
 
-fn cleanup_expired_archive_with<F>(
+pub(crate) fn cleanup_expired_archive_with<F>(
     archive_dir: &Path,
     days: u32,
+    archived_at: &HashMap<PathBuf, SystemTime>,
     mut delete: F,
 ) -> io::Result<usize>
 where
@@ -129,7 +308,7 @@ where
             for child in fs::read_dir(&path)? {
                 let child = child?;
                 let child_path = child.path();
-                if is_expired(&child_path, cutoff)? {
+                if is_expired(&child_path, cutoff, archived_at)? {
                     delete(&child_path)?;
                     removed += 1;
                 }
@@ -139,7 +318,7 @@ where
             if is_date_dir(&name) && is_dir_empty(&path)? {
                 fs::remove_dir(&path)?;
             }
-        } else if is_expired(&path, cutoff)? {
+        } else if is_expired(&path, cutoff, archived_at)? {
             delete(&path)?;
             removed += 1;
         }
@@ -156,11 +335,30 @@ fn is_category_dir(name: &str) -> bool {
     CATEGORY_DIRS.contains(&name)
 }
 
-fn is_expired(path: &Path, cutoff: SystemTime) -> io::Result<bool> {
-    // `symlink_metadata` не идёт по ссылке: битая символическая ссылка
-    // в архиве не должна ломать всю очистку.
-    let modified = fs::symlink_metadata(path)?.modified()?;
-    Ok(modified < cutoff)
+fn is_expired(
+    path: &Path,
+    cutoff: SystemTime,
+    archived_at: &HashMap<PathBuf, SystemTime>,
+) -> io::Result<bool> {
+    // Срок хранения считаем от момента попадания в архив (запись журнала),
+    // а не от mtime файла: старый документ, перенесённый в архив только что,
+    // не должен сразу отправиться в Корзину. Для объектов вне журнала
+    // (например, после ротации истории) остаётся запасной вариант по mtime.
+    let archived = archived_at
+        .get(path)
+        .copied()
+        .or_else(|| fs::canonicalize(path).ok().and_then(|canonical| archived_at.get(&canonical).copied()));
+
+    let timestamp = match archived {
+        Some(time) => time,
+        None => {
+            // `symlink_metadata` не идёт по ссылке: битая символическая ссылка
+            // в архиве не должна ломать всю очистку.
+            fs::symlink_metadata(path)?.modified()?
+        }
+    };
+
+    Ok(timestamp < cutoff)
 }
 
 fn is_dir_empty(path: &Path) -> io::Result<bool> {
@@ -190,10 +388,16 @@ fn category_for(path: &Path) -> &'static str {
     }
 }
 
+/// Занят ли путь: `symlink_metadata` учитывает и битые симлинки, которые
+/// `Path::exists()` считает свободным местом.
+fn path_is_occupied(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
 /// Подбирает свободное имя в каталоге, добавляя ` (2)`, ` (3)` и т.д.
 pub(crate) fn unique_destination(directory: &Path, file_name: &OsStr, is_dir: bool) -> PathBuf {
     let candidate = directory.join(file_name);
-    if !candidate.exists() {
+    if !path_is_occupied(&candidate) {
         return candidate;
     }
 
@@ -221,23 +425,69 @@ pub(crate) fn unique_destination(directory: &Path, file_name: &OsStr, is_dir: bo
             None => format!("{stem} ({counter})"),
         };
         let candidate = directory.join(name);
-        if !candidate.exists() {
+        if !path_is_occupied(&candidate) {
             return candidate;
         }
         counter += 1;
     }
 }
 
+/// Атомарное переименование без перезаписи на macOS.
+///
+/// `renamex_np(..., RENAME_EXCL)` возвращает `EEXIST`, если целевой путь уже
+/// занят — включая битый симлинк, который `Path::exists()` не видит.
+#[cfg(target_os = "macos")]
+fn rename_no_overwrite(src: &Path, destination: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let src = CString::new(src.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))?;
+    let destination = CString::new(destination.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))?;
+
+    // SAFETY: оба указателя валидны и завершаются NUL; строки живут до конца вызова.
+    let result = unsafe {
+        libc::renamex_np(
+            src.as_ptr(),
+            destination.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn rename_no_overwrite(src: &Path, destination: &Path) -> io::Result<()> {
+    fs::rename(src, destination)
+}
+
 /// Переносит объект, откатываясь на копирование при переносе между дисками.
 pub(crate) fn move_path(src: &Path, destination: &Path) -> io::Result<()> {
-    match fs::rename(src, destination) {
+    match rename_no_overwrite(src, destination) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
             if let Err(copy_err) = copy_recursive(src, destination) {
                 let _ = remove_path(destination);
                 return Err(copy_err);
             }
-            remove_path(src)
+            match remove_path(src) {
+                Ok(()) => Ok(()),
+                // Копия уже надёжно лежит в архиве. Сообщаем об ошибке
+                // отдельным маркером, чтобы движок не удалял запись журнала:
+                // иначе файл в архиве остался бы без возможности Undo.
+                Err(remove_err) => Err(io::Error::new(
+                    remove_err.kind(),
+                    format!(
+                        "{ERR_SOURCE_PARTIALLY_REMOVED}: {}: {remove_err}",
+                        src.display()
+                    ),
+                )),
+            }
         }
         Err(err) => Err(err),
     }
@@ -278,7 +528,9 @@ fn copy_recursive(src: &Path, destination: &Path) -> io::Result<()> {
             ))
         }
     } else if file_type.is_dir() {
-        fs::create_dir_all(destination)?;
+        // `create_dir`, а не `create_dir_all`: существующий каталог (в том
+        // числе битый симлинк) не должен сливаться с копией.
+        fs::create_dir(destination)?;
         for entry in fs::read_dir(src)? {
             let entry = entry?;
             copy_recursive(&entry.path(), &destination.join(entry.file_name()))?;
@@ -290,14 +542,33 @@ fn copy_recursive(src: &Path, destination: &Path) -> io::Result<()> {
 }
 
 fn copy_file_verified(src: &Path, destination: &Path) -> io::Result<()> {
-    let src_size = fs::metadata(src)?.len();
-    let copied = match fs::copy(src, destination) {
+    use std::io::Write;
+
+    let src_metadata = fs::metadata(src)?;
+    let src_size = src_metadata.len();
+
+    // `create_new` не даёт перезаписать существующий файл или битый симлинк
+    // при гонке: в отличие от `fs::copy`, он атомарно требует новый путь.
+    let mut source = fs::File::open(src)?;
+    let mut target = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+
+    let copied = match io::copy(&mut source, &mut target) {
         Ok(copied) => copied,
         Err(err) => {
+            drop(target);
             let _ = fs::remove_file(destination);
             return Err(err);
         }
     };
+    if let Err(err) = target.flush() {
+        drop(target);
+        let _ = fs::remove_file(destination);
+        return Err(err);
+    }
+    drop(target);
 
     let dst_size = match fs::metadata(destination) {
         Ok(metadata) => metadata.len(),
@@ -315,6 +586,7 @@ fn copy_file_verified(src: &Path, destination: &Path) -> io::Result<()> {
         )));
     }
 
+    let _ = fs::set_permissions(destination, src_metadata.permissions());
     Ok(())
 }
 
@@ -571,7 +843,7 @@ mod tests {
             .set_modified(old_time)
             .expect("set mtime");
 
-        let removed = cleanup_expired_archive_with(&archive, 7, |path| {
+        let removed = cleanup_expired_archive_with(&archive, 7, &HashMap::new(), |path| {
             let file_type = fs::symlink_metadata(path)?.file_type();
             if file_type.is_dir() {
                 fs::remove_dir_all(path)
@@ -607,7 +879,7 @@ mod tests {
         fs::create_dir_all(&images).unwrap();
         symlink(archive.join("missing-target"), images.join("broken.png")).unwrap();
 
-        let removed = cleanup_expired_archive_with(&archive, 7, |path| {
+        let removed = cleanup_expired_archive_with(&archive, 7, &HashMap::new(), |path| {
             fs::remove_file(path)
         })
         .expect("битая ссылка не должна ломать очистку");
@@ -652,7 +924,8 @@ mod tests {
         }
 
         let removed =
-            cleanup_expired_archive_with(&archive, 7, fake_delete).expect("cleanup archive");
+            cleanup_expired_archive_with(&archive, 7, &HashMap::new(), fake_delete)
+                .expect("cleanup archive");
 
         assert_eq!(removed, 4);
         assert!(!old_dated.exists());
@@ -666,5 +939,116 @@ mod tests {
             "опустевшая папка даты должна быть удалена"
         );
         assert!(archive.join("2026-01-01").exists());
+    }
+
+    #[test]
+    fn validate_archive_dir_rejects_dangerous_locations() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let desktop = root.path().join("Users").join("alice").join("Desktop");
+        let safe = root.path().join("Users").join("alice").join("Documents").join("Archive");
+        fs::create_dir_all(&desktop).unwrap();
+
+        // Обычный архив и архив внутри Рабочего стола разрешены.
+        validate_archive_dir(&desktop, &safe).expect("safe archive");
+        validate_archive_dir(&desktop, &desktop.join("Archive")).expect("archive inside desktop");
+
+        let err = validate_archive_dir(&desktop, &desktop).unwrap_err();
+        assert_eq!(err.to_string(), ERR_ARCHIVE_IS_DESKTOP);
+
+        for ancestor in [desktop.parent().unwrap(), desktop.parent().unwrap().parent().unwrap()] {
+            let err = validate_archive_dir(&desktop, ancestor).unwrap_err();
+            assert_eq!(err.to_string(), ERR_ARCHIVE_IS_DESKTOP_PARENT);
+        }
+
+        let err = validate_archive_dir(&desktop, Path::new("/")).unwrap_err();
+        assert_eq!(err.to_string(), ERR_ARCHIVE_IS_ROOT);
+
+        #[cfg(target_os = "macos")]
+        for system in [
+            "/System",
+            "/System/Library",
+            "/Library",
+            "/Applications",
+            "/usr",
+            "/private/etc",
+            "/dev",
+        ] {
+            let err = validate_archive_dir(&desktop, Path::new(system)).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                ERR_ARCHIVE_IS_SYSTEM_DIR,
+                "системная директория должна отклоняться: {system}"
+            );
+        }
+    }
+
+    #[test]
+    fn recently_archived_old_file_is_not_expired_by_mtime() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let archive = root.path().join("archive");
+        let old = archive.join("2026-01-01").join("old.txt");
+        write(&old, "old document");
+
+        // Файл выглядит старым по mtime, но в журнале попал в архив только что.
+        let old_time = SystemTime::now() - Duration::from_secs(10 * 86_400);
+        fs::File::open(&old)
+            .unwrap()
+            .set_modified(old_time)
+            .expect("set mtime");
+
+        let mut archived_at = HashMap::new();
+        archived_at.insert(old.clone(), SystemTime::now());
+
+        let removed = cleanup_expired_archive_with(&archive, 7, &archived_at, |path| {
+            fs::remove_file(path)
+        })
+        .expect("cleanup archive");
+
+        assert_eq!(removed, 0, "свежая запись в архиве не должна удаляться");
+        assert!(old.exists(), "старый по mtime документ должен остаться в архиве");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn move_path_never_overwrites_existing_file_or_broken_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().expect("temp dir");
+        let src = root.path().join("source.txt");
+        write(&src, "new");
+
+        let existing = root.path().join("existing.txt");
+        write(&existing, "keep");
+
+        let err = move_path(&src, &existing).expect_err("existing file must not be overwritten");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "keep");
+        assert!(src.exists());
+
+        let broken = root.path().join("broken-link");
+        symlink(root.path().join("missing-target"), &broken).unwrap();
+
+        let err = move_path(&src, &broken).expect_err("broken symlink must not be overwritten");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(
+            fs::symlink_metadata(&broken)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "битый симлинк должен остаться на месте"
+        );
+        assert!(src.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unique_destination_treats_broken_symlink_as_occupied() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().expect("temp dir");
+        symlink(root.path().join("missing-target"), root.path().join("report.pdf")).unwrap();
+
+        let destination = unique_destination(root.path(), OsStr::new("report.pdf"), false);
+        assert_eq!(destination, root.path().join("report (2).pdf"));
     }
 }

@@ -113,6 +113,12 @@ impl Journal {
         self.record_batch(Vec::new());
     }
 
+    /// Метка последней пачки — используется движком, чтобы отличить свою
+    /// текущую пачку от предыдущей исторической после удаления пустой.
+    pub fn last_batch_timestamp(&self) -> Option<&str> {
+        self.batches.last().map(|batch| batch.timestamp.as_str())
+    }
+
     /// Добавляет элемент в последнюю (текущую) пачку.
     pub fn push_last_item(&mut self, item: MovedItem) {
         if let Some(batch) = self.batches.last_mut() {
