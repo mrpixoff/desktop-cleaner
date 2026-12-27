@@ -10,7 +10,7 @@ use crate::config::{
     legacy_default_screenshot_prefixes, sync_launch_agent, CleanMode, Config, Language, SortMode,
     Timer,
 };
-use crate::engine::run_cleanup_once;
+use crate::engine::{align_desktop_icons, run_cleanup_once};
 use crate::journal::undo_last_batch;
 use crate::lock::{settings_marker_path, SettingsPresence};
 use eframe::egui::{
@@ -83,6 +83,7 @@ struct Strings {
     quit: &'static str,
     undo: &'static str,
     clean_now: &'static str,
+    align_desktop: &'static str,
     save: &'static str,
     open_archive: &'static str,
     ready: &'static str,
@@ -141,6 +142,7 @@ const EN: Strings = Strings {
     quit: "Quit",
     undo: "Undo last",
     clean_now: "Clean by rules",
+    align_desktop: "Align Desktop icons",
     save: "Save and hide to background",
     open_archive: "Open archive",
     ready: "Ready.",
@@ -199,6 +201,7 @@ const RU: Strings = Strings {
     quit: "Выход",
     undo: "Вернуть последнее (Undo)",
     clean_now: "Очистить по правилам",
+    align_desktop: "Выровнять иконки Desktop",
     save: "Сохранить и свернуть в фон",
     open_archive: "Открыть архив",
     ready: "Готово.",
@@ -217,6 +220,40 @@ fn strings(language: Language) -> &'static Strings {
     match language {
         Language::En => &EN,
         Language::Ru => &RU,
+    }
+}
+
+fn config_error_message(language: Language, path: &Path, err: &io::Error) -> String {
+    match language {
+        Language::En => format!(
+            "Cannot read {}: {err}. Cleanup is paused; fix the config file before cleanup can resume.",
+            path.display()
+        ),
+        Language::Ru => format!(
+            "Не удалось прочитать {}: {err}. Очистка приостановлена; исправьте config.json перед возобновлением уборки.",
+            path.display()
+        ),
+    }
+}
+
+fn paused_config() -> Config {
+    let mut config = Config::default();
+    config.enabled = false;
+    config
+}
+
+fn load_tray_config(path: &Path) -> (Config, Option<String>) {
+    match Config::load_from(path) {
+        Ok(config) => (config, None),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => (paused_config(), None),
+        Err(err) => {
+            let fallback = Config::default();
+            let message = config_error_message(fallback.resolved_language(), path, &err);
+            eprintln!("desktop_cleaner: {message}");
+            let mut paused = fallback;
+            paused.enabled = false;
+            (paused, Some(message))
+        }
     }
 }
 
@@ -409,6 +446,7 @@ struct SettingsApp {
     by_category: bool,
     status: String,
     status_is_error: bool,
+    config_error: Option<String>,
     should_close: bool,
 }
 
@@ -420,7 +458,19 @@ impl SettingsApp {
         desktop_dir: PathBuf,
     ) -> Self {
         configure_style(&cc.egui_ctx);
-        let config = Config::load_from(&config_path).unwrap_or_default();
+        let (config, config_error) = match Config::load_from(&config_path) {
+            Ok(config) => (config, None),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (Config::default(), None),
+            Err(err) => {
+                let fallback = Config::default();
+                let message = config_error_message(fallback.resolved_language(), &config_path, &err);
+                eprintln!("desktop_cleaner: {message}");
+                let mut paused = fallback;
+                paused.enabled = false;
+                (paused, Some(message))
+            }
+        };
+        let status_is_error = config_error.is_some();
 
         let mode_index = match &config.mode {
             CleanMode::Nothing => 0,
@@ -474,9 +524,42 @@ impl SettingsApp {
             archive_text: config.archive_dir.to_string_lossy().into_owned(),
             auto_delete_days: config.auto_delete_days,
             by_category: config.sort_mode == SortMode::ByCategory,
-            status: String::new(),
-            status_is_error: false,
+            status: config_error.clone().unwrap_or_default(),
+            status_is_error,
+            config_error,
             should_close: false,
+        }
+    }
+
+    /// Загружает config для изменения настроек. Отсутствующий файл допускает
+    /// первый запуск; повреждённый существующий файл не перезаписывается.
+    fn load_config_for_update(&mut self) -> Option<Config> {
+        match Config::load_from(&self.config_path) {
+            Ok(config) => {
+                self.config_error = None;
+                Some(config)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                match self.build_config() {
+                    Ok(config) => {
+                        self.config_error = None;
+                        Some(config)
+                    }
+                    Err(message) => {
+                        self.status = message;
+                        self.status_is_error = true;
+                        None
+                    }
+                }
+            }
+            Err(err) => {
+                let message = config_error_message(self.language, &self.config_path, &err);
+                eprintln!("desktop_cleaner: {message}");
+                self.config_error = Some(message.clone());
+                self.status = message;
+                self.status_is_error = true;
+                None
+            }
         }
     }
 
@@ -542,10 +625,17 @@ impl SettingsApp {
     }
 
     fn save(&mut self) {
+        // Не даём кнопке Save неявно заменить повреждённый существующий
+        // config формой с дефолтами. Первый запуск (отсутствующий файл)
+        // по-прежнему разрешён.
+        if self.load_config_for_update().is_none() {
+            return;
+        }
         let t = strings(self.language);
         match self.build_config() {
             Ok(config) => match config.save_to(&self.config_path) {
                 Ok(()) => {
+                    self.config_error = None;
                     self.status = t.status_saved.into();
                     self.status_is_error = false;
                     self.should_close = true;
@@ -567,17 +657,16 @@ impl SettingsApp {
         let t = strings(self.language);
 
         // Пишем только главный тумблер, сохраняя остальные настройки с диска.
-        // На первом запуске файла ещё нет — берём текущую форму.
-        let mut config = if self.config_path.exists() {
-            Config::load_from(&self.config_path)
-                .unwrap_or_else(|_| self.build_config().unwrap_or_default())
-        } else {
-            self.build_config().unwrap_or_default()
+        // На первом запуске файла ещё нет — берём текущую форму. При ошибке
+        // существующего config обновление прерывается, а не перезаписывает его.
+        let Some(mut config) = self.load_config_for_update() else {
+            return;
         };
         config.enabled = enabled;
 
         match config.save_to(&self.config_path) {
             Ok(()) => {
+                self.config_error = None;
                 self.status = if enabled {
                     t.status_auto_on.into()
                 } else {
@@ -608,11 +697,8 @@ impl SettingsApp {
         self.language = language;
         let t = strings(language);
 
-        let mut config = if self.config_path.exists() {
-            Config::load_from(&self.config_path)
-                .unwrap_or_else(|_| self.build_config().unwrap_or_default())
-        } else {
-            self.build_config().unwrap_or_default()
+        let Some(mut config) = self.load_config_for_update() else {
+            return;
         };
         config.language = Some(language);
         if translated_prefixes {
@@ -623,6 +709,7 @@ impl SettingsApp {
 
         match config.save_to(&self.config_path) {
             Ok(()) => {
+                self.config_error = None;
                 self.status = t.language_changed.into();
                 self.status_is_error = false;
             }
@@ -641,11 +728,8 @@ impl SettingsApp {
                 let actual = launch_agent_status().unwrap_or(enabled);
                 self.launch_at_login = actual;
 
-                let mut config = if self.config_path.exists() {
-                    Config::load_from(&self.config_path)
-                        .unwrap_or_else(|_| self.build_config().unwrap_or_default())
-                } else {
-                    self.build_config().unwrap_or_default()
+                let Some(mut config) = self.load_config_for_update() else {
+                    return;
                 };
                 config.launch_at_login = actual;
 
@@ -655,6 +739,7 @@ impl SettingsApp {
                     return;
                 }
 
+                self.config_error = None;
                 self.status = match (actual, self.language) {
                     (true, Language::Ru) => "Автозапуск при входе включён.".into(),
                     (true, Language::En) => "Launch at login enabled.".into(),
@@ -676,6 +761,11 @@ impl SettingsApp {
 
     fn clean_now(&mut self) {
         let t = strings(self.language);
+        // Даже ручная очистка не должна использовать дефолты при повреждённом
+        // существующем config и не должна перезаписывать его перед уборкой.
+        if self.load_config_for_update().is_none() {
+            return;
+        }
         let config = match self.build_config() {
             Ok(config) => config,
             Err(message) => {
@@ -691,6 +781,7 @@ impl SettingsApp {
             self.status_is_error = true;
             return;
         }
+        self.config_error = None;
 
         match run_cleanup_once(&self.desktop_dir, &config, &self.journal_path) {
             Ok(0) => {
@@ -736,10 +827,32 @@ impl SettingsApp {
 
     fn open_archive(&mut self) {
         let t = strings(self.language);
-        let archive_dir = self
-            .build_config()
-            .map(|config| config.archive_dir)
-            .unwrap_or_else(|_| Config::load_from(&self.config_path).unwrap_or_default().archive_dir);
+        // Даже открытие папки не должно использовать дефолтный archive_dir
+        // при повреждённом существующем config.
+        if self.load_config_for_update().is_none() {
+            return;
+        }
+        let archive_dir = match self.build_config() {
+            Ok(config) => config.archive_dir,
+            Err(_) => match Config::load_from(&self.config_path) {
+                Ok(config) => config.archive_dir,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    // Только действительно отсутствующий config допускает
+                    // first-run fallback; повреждённый или недоступный файл
+                    // не заменяем.
+                    default_archive_dir_for(self.language)
+                }
+                Err(err) => {
+                    let message =
+                        config_error_message(self.language, &self.config_path, &err);
+                    eprintln!("desktop_cleaner: {message}");
+                    self.config_error = Some(message.clone());
+                    self.status = message;
+                    self.status_is_error = true;
+                    return;
+                }
+            },
+        };
 
         if let Err(err) = fs::create_dir_all(&archive_dir) {
             self.status = t.archive_create_error(&err.to_string());
@@ -1374,12 +1487,14 @@ struct TrayApp {
     launch_item: Option<CheckMenuItem>,
     settings_item: Option<MenuItem>,
     cleanup_item: Option<MenuItem>,
+    align_item: Option<MenuItem>,
     undo_item: Option<MenuItem>,
     quit_item: Option<MenuItem>,
     enabled_id: Option<MenuId>,
     launch_id: Option<MenuId>,
     settings_id: Option<MenuId>,
     cleanup_id: Option<MenuId>,
+    align_id: Option<MenuId>,
     undo_id: Option<MenuId>,
     quit_id: Option<MenuId>,
     last_enabled_sync: Instant,
@@ -1410,12 +1525,14 @@ pub fn run_tray(
         launch_item: None,
         settings_item: None,
         cleanup_item: None,
+        align_item: None,
         undo_item: None,
         quit_item: None,
         enabled_id: None,
         launch_id: None,
         settings_id: None,
         cleanup_id: None,
+        align_id: None,
         undo_id: None,
         quit_id: None,
         last_enabled_sync: Instant::now(),
@@ -1433,7 +1550,8 @@ impl TrayApp {
             return;
         }
 
-        match build_tray(&Config::load_from(&self.config_path).unwrap_or_default()) {
+        let (config, _) = load_tray_config(&self.config_path);
+        match build_tray(&config) {
             Ok(handles) => {
                 self.tray = Some(handles.tray);
                 self.enabled_id = Some(handles.enabled_id);
@@ -1442,10 +1560,12 @@ impl TrayApp {
                 self.launch_item = Some(handles.launch_item);
                 self.settings_item = Some(handles.settings_item);
                 self.cleanup_item = Some(handles.cleanup_item);
+                self.align_item = Some(handles.align_item);
                 self.undo_item = Some(handles.undo_item);
                 self.quit_item = Some(handles.quit_item);
                 self.settings_id = Some(handles.settings_id);
                 self.cleanup_id = Some(handles.cleanup_id);
+                self.align_id = Some(handles.align_id);
                 self.undo_id = Some(handles.undo_id);
                 self.quit_id = Some(handles.quit_id);
             }
@@ -1454,6 +1574,7 @@ impl TrayApp {
                 self.exit = true;
             }
         }
+        self.sync_labels();
     }
 
     /// Переключает автозапуск из меню трея.
@@ -1538,7 +1659,7 @@ impl TrayApp {
 
     /// Подхватывает состояние и язык из config.json (их могли изменить в окне).
     fn sync_labels(&self) {
-        let config = Config::load_from(&self.config_path).unwrap_or_default();
+        let (config, config_error) = load_tray_config(&self.config_path);
         let t = strings(config.resolved_language());
 
         set_item_text(
@@ -1552,8 +1673,14 @@ impl TrayApp {
         }
         set_item_text(&self.settings_item, t.settings);
         set_item_text(&self.cleanup_item, t.clean_now);
+        set_item_text(&self.align_item, t.align_desktop);
         set_item_text(&self.undo_item, t.undo);
         set_item_text(&self.quit_item, t.quit);
+
+        if let Some(tray) = &self.tray {
+            let tooltip = config_error.as_deref().unwrap_or("Desktop Cleaner");
+            let _ = tray.set_tooltip(Some(tooltip));
+        }
     }
 
     fn handle_menu(&mut self, id: &MenuId) {
@@ -1570,10 +1697,26 @@ impl TrayApp {
             let journal_path = self.journal_path.clone();
             let desktop_dir = self.desktop_dir.clone();
             std::thread::spawn(move || {
-                let config = Config::load_from(&config_path).unwrap_or_default();
+                let config = match Config::load_from(&config_path) {
+                    Ok(config) => config,
+                    Err(err) => {
+                        eprintln!(
+                            "desktop_cleaner: ручная очистка запрещена из-за config {}: {err}",
+                            config_path.display()
+                        );
+                        return;
+                    }
+                };
                 match run_cleanup_once(&desktop_dir, &config, &journal_path) {
                     Ok(count) => eprintln!("desktop_cleaner: убрано объектов: {count}"),
                     Err(err) => eprintln!("desktop_cleaner: ошибка уборки: {err}"),
+                }
+            });
+        } else if self.align_id.as_ref() == Some(id) {
+            let desktop_dir = self.desktop_dir.clone();
+            std::thread::spawn(move || {
+                if let Err(err) = align_desktop_icons(&desktop_dir) {
+                    eprintln!("desktop_cleaner: выравнивание иконок не удалось: {err}");
                 }
             });
         } else if self.undo_id.as_ref() == Some(id) {
@@ -1650,12 +1793,14 @@ struct TrayHandles {
     launch_item: CheckMenuItem,
     settings_item: MenuItem,
     cleanup_item: MenuItem,
+    align_item: MenuItem,
     undo_item: MenuItem,
     quit_item: MenuItem,
     enabled_id: MenuId,
     launch_id: MenuId,
     settings_id: MenuId,
     cleanup_id: MenuId,
+    align_id: MenuId,
     undo_id: MenuId,
     quit_id: MenuId,
 }
@@ -1680,6 +1825,7 @@ fn build_tray(config: &Config) -> Result<TrayHandles, Box<dyn Error>> {
     let launch = CheckMenuItem::new(t.launch_at_login, true, launch_enabled, None);
     let settings = MenuItem::new(t.settings, true, None);
     let cleanup = MenuItem::new(t.clean_now, true, None);
+    let align = MenuItem::new(t.align_desktop, true, None);
     let undo = MenuItem::new(t.undo, true, None);
     let quit = MenuItem::new(t.quit, true, None);
 
@@ -1688,6 +1834,7 @@ fn build_tray(config: &Config) -> Result<TrayHandles, Box<dyn Error>> {
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&settings)?;
     menu.append(&cleanup)?;
+    menu.append(&align)?;
     menu.append(&undo)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&quit)?;
@@ -1709,10 +1856,12 @@ fn build_tray(config: &Config) -> Result<TrayHandles, Box<dyn Error>> {
         launch_item: launch,
         settings_item: settings.clone(),
         cleanup_item: cleanup.clone(),
+        align_item: align.clone(),
         undo_item: undo.clone(),
         quit_item: quit.clone(),
         settings_id: settings.id().clone(),
         cleanup_id: cleanup.id().clone(),
+        align_id: align.id().clone(),
         undo_id: undo.id().clone(),
         quit_id: quit.id().clone(),
     })

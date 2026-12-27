@@ -6,6 +6,8 @@ use crate::archive::{
 };
 use crate::classify::should_archive;
 use crate::config::{Config, Timer};
+#[cfg(target_os = "macos")]
+use crate::config::resolve_desktop_dir;
 use crate::journal::{Journal, MovedItem};
 use crate::lock::{operations_lock_path, settings_window_open, FileLock};
 use chrono::Local;
@@ -86,7 +88,10 @@ pub fn start_watcher(
         return;
     }
 
-    let mut config = Config::load_from(&config_path).unwrap_or_default();
+    // Существующий повреждённый config не заменяется дефолтами. В этом
+    // случае reload_config вернёт конфигурацию с enabled=false, и все
+    // автоматические проходы останутся на паузе до исправления файла.
+    let mut config = reload_config(&config_path, &Config::default());
 
     let mut last_archive_cleanup = Instant::now();
 
@@ -96,7 +101,8 @@ pub fn start_watcher(
     {
         run_and_log(&desktop_dir, &config, &journal_path);
         cleanup_archive_if_due(&desktop_dir, &config, &journal_path, &mut last_archive_cleanup, true);
-        drain_events(&receiver);
+        // События, пришедшие во время стартового прохода, остаются в канале:
+        // следующая итерация увидит их и запланирует повторную уборку.
     }
 
     let mut last_event: Option<Instant> = None;
@@ -183,8 +189,10 @@ pub fn start_watcher(
                         cleanup_archive_if_due(&desktop_dir, &config, &journal_path, &mut last_archive_cleanup, true);
                     }
 
-                    // События от собственных перемещений не должны запускать новый проход.
-                    drain_events(&receiver);
+                    // Не стираем события, пришедшие во время прохода. Если канал
+                    // не пуст, сразу планируем ещё один проход: новый файл не
+                    // должен остаться на Desktop из-за собственной уборки.
+                    schedule_repeat_if_events(&receiver, &mut last_event);
                     last_poll = Instant::now();
                 }
             }
@@ -341,28 +349,96 @@ fn run_cleanup_filtered(
         }
     }
 
-    // Finder иногда оставляет пустые «дыры» на месте убранных файлов.
-    // Просим его выровнять значки, но только для настоящего Рабочего стола,
-    // чтобы не трогать Finder во время тестов с временными папками.
-    #[cfg(target_os = "macos")]
-    if count > 0 && is_real_desktop(desktop_dir) {
-        let _ = std::process::Command::new("osascript")
-            .args([
-                "-e",
-                "tell application \"Finder\" to clean up window of desktop",
-            ])
-            .spawn();
+    // Выравнивание иконок Finder больше не вызывается автоматически после
+    // каждой уборки. Оно доступно только явной командой меню трея: автоматический
+    // AppleScript мог игнорироваться, блокироваться Automation-диалогом или
+    // менять пользовательскую раскладку без согласия пользователя.
+    Ok(count)
+}
+
+/// Явно выравнивает иконки настоящего Рабочего стола через Finder.
+///
+/// Tray action вызывает эту функцию в отдельном worker thread. `osascript`
+/// опрашивается с жёстким лимитом 5 секунд; при таймауте процесс завершается
+/// и `wait()` забирает его, чтобы не оставался zombie. Дополнительного
+/// detached worker и второго таймаута здесь нет.
+#[cfg(target_os = "macos")]
+pub fn align_desktop_icons(desktop_dir: &Path) -> io::Result<()> {
+    if !is_real_desktop(desktop_dir) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the requested folder is not the resolved Desktop folder",
+        ));
     }
 
-    Ok(count)
+    run_finder_clean_up()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn align_desktop_icons(_desktop_dir: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Finder alignment is only available on macOS",
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn run_finder_clean_up() -> io::Result<()> {
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("osascript")
+        .args([
+            "-e",
+            "tell application \"Finder\" to clean up window of desktop",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                return Err(io::Error::other(format!(
+                    "Finder clean up failed with status {status}"
+                )));
+            }
+            Ok(None) if Instant::now() >= deadline => {
+                let kill_result = child.kill();
+                let wait_result = child.wait();
+                if let Err(err) = kill_result {
+                    return Err(err);
+                }
+                if let Err(err) = wait_result {
+                    return Err(err);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Finder clean up exceeded 5 seconds",
+                ));
+            }
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(Duration::from_millis(50).min(remaining));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
 fn is_real_desktop(desktop_dir: &Path) -> bool {
-    let Some(real_desktop) = dirs::desktop_dir() else {
+    let Some(real_desktop) = resolve_desktop_dir() else {
         return false;
     };
 
+    // Оба пути канонизируются: iCloud Desktop может быть symlink или иметь
+    // другой lexical path, чем dirs::desktop_dir().
     same_directory(&real_desktop, desktop_dir)
 }
 
@@ -437,7 +513,18 @@ fn same_directory(a: &Path, b: &Path) -> bool {
 }
 
 fn reload_config(config_path: &Path, fallback: &Config) -> Config {
-    Config::load_from(config_path).unwrap_or_else(|_| fallback.clone())
+    match Config::load_from(config_path) {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!(
+                "desktop_cleaner: config {} is invalid or unavailable; cleanup is paused: {err}",
+                config_path.display()
+            );
+            let mut paused = fallback.clone();
+            paused.enabled = false;
+            paused
+        }
+    }
 }
 
 /// Возвращает возраст файла по самой свежей из доступных меток времени.
@@ -489,7 +576,21 @@ fn archive_entry_times(journal: &Journal) -> HashMap<PathBuf, SystemTime> {
     times
 }
 
+static ARCHIVE_CLEANUP_BUSY: AtomicBool = AtomicBool::new(false);
+
+struct ArchiveCleanupBusyGuard;
+
+impl Drop for ArchiveCleanupBusyGuard {
+    fn drop(&mut self) {
+        ARCHIVE_CLEANUP_BUSY.store(false, Ordering::Release);
+    }
+}
+
 /// Отправляет устаревшие объекты архива в Корзину, если включено автоудаление.
+///
+/// Потенциально блокирующий Finder/AppleScript вызов выполняется в отдельном
+/// потоке. Watcher только непересекаемо берёт operations lock и передаёт его
+/// worker, поэтому lock не теряется раньше начала очистки.
 fn cleanup_archive_if_due(
     desktop_dir: &Path,
     config: &Config,
@@ -518,18 +619,44 @@ fn cleanup_archive_if_due(
         return;
     }
 
-    // Очистка архива выполняется под той же блокировкой операций, что и
-    // уборка/Undo. Если сейчас идёт другая операция — попробуем позже.
-    match FileLock::acquire(&operations_lock_path(journal_path), Duration::ZERO) {
-        Ok(Some(_lock)) => {}
+    // Неблокирующее acquisition не замораживает FSEvents. Lock переносится в
+    // worker целиком и живёт до завершения cleanup_expired_archive.
+    let operation_lock = match FileLock::acquire(
+        &operations_lock_path(journal_path),
+        Duration::ZERO,
+    ) {
+        Ok(Some(lock)) => lock,
         Ok(None) => return,
         Err(err) => {
             eprintln!("desktop_cleaner: не удалось взять лок для очистки архива: {err}");
             return;
         }
+    };
+
+    if ARCHIVE_CLEANUP_BUSY
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        drop(operation_lock);
+        return;
     }
 
-    let archived_at = match Journal::load_from(journal_path) {
+    *last_run = Instant::now();
+    let archive_dir = config.archive_dir.clone();
+    let journal_path = journal_path.to_path_buf();
+    std::thread::spawn(move || {
+        let _busy_guard = ArchiveCleanupBusyGuard;
+        run_archive_cleanup(archive_dir, journal_path, days, operation_lock);
+    });
+}
+
+fn run_archive_cleanup(
+    archive_dir: PathBuf,
+    journal_path: PathBuf,
+    days: u32,
+    _operation_lock: FileLock,
+) {
+    let archived_at = match Journal::load_from(&journal_path) {
         Ok(journal) => archive_entry_times(&journal),
         Err(err) => {
             eprintln!("desktop_cleaner: не удалось прочитать журнал для очистки архива: {err}");
@@ -537,9 +664,7 @@ fn cleanup_archive_if_due(
         }
     };
 
-    *last_run = Instant::now();
-
-    match cleanup_expired_archive(&config.archive_dir, days, &archived_at) {
+    match cleanup_expired_archive(&archive_dir, days, &archived_at) {
         Ok(0) => {}
         Ok(count) => {
             eprintln!("desktop_cleaner: отправлено в Корзину из архива: {count}");
@@ -560,8 +685,27 @@ fn run_and_log(desktop_dir: &Path, config: &Config, journal_path: &Path) {
     }
 }
 
-fn drain_events(receiver: &Receiver<notify::Result<notify::Event>>) {
-    while receiver.try_recv().is_ok() {}
+fn schedule_repeat_if_events(
+    receiver: &Receiver<notify::Result<notify::Event>>,
+    last_event: &mut Option<Instant>,
+) {
+    if drain_events(receiver) {
+        // DEBOUNCE уже истёк, поэтому следующий loop iteration сразу сделает
+        // повторный проход, а не будет ждать ещё три секунды.
+        *last_event = Some(
+            Instant::now()
+                .checked_sub(DEBOUNCE)
+                .unwrap_or_else(Instant::now),
+        );
+    }
+}
+
+fn drain_events(receiver: &Receiver<notify::Result<notify::Event>>) -> bool {
+    let mut received = false;
+    while receiver.try_recv().is_ok() {
+        received = true;
+    }
+    received
 }
 
 /// Пора ли выполнять ежедневную уборку.
@@ -996,6 +1140,19 @@ mod tests {
     }
 
     #[test]
+    fn invalid_config_pauses_watcher_without_overwriting_it() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let config_path = root.path().join("config.json");
+        let broken = "{ broken config";
+        fs::write(&config_path, broken).expect("write broken config");
+        let fallback = Config::default();
+
+        let loaded = reload_config(&config_path, &fallback);
+        assert!(!loaded.enabled, "invalid config must fail closed");
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), broken);
+    }
+
+    #[test]
     fn archive_parent_of_desktop_is_rejected_before_cleanup() {
         let root = tempfile::tempdir().expect("temp dir");
         let desktop = root.path().join("Desktop");
@@ -1087,13 +1244,16 @@ mod tests {
             &archive,
             7,
             &archived_at,
-            |path| {
-                let file_type = fs::symlink_metadata(path)?.file_type();
-                if file_type.is_dir() {
-                    fs::remove_dir_all(path)
-                } else {
-                    fs::remove_file(path)
+            |victims| {
+                for path in victims {
+                    let file_type = fs::symlink_metadata(path)?.file_type();
+                    if file_type.is_dir() {
+                        fs::remove_dir_all(path)?;
+                    } else {
+                        fs::remove_file(path)?;
+                    }
                 }
+                Ok(())
             },
         )
         .expect("cleanup archive");
