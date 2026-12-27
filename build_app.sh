@@ -159,6 +159,10 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
     <string>11.0</string>
     <key>LSUIElement</key>
     <true/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Desktop Cleaner uses Finder to move expired items to Trash and, only on request, align Desktop icons. Desktop Cleaner использует Finder для перемещения старых объектов в Корзину и по явному запросу выравнивания иконок Desktop.</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>Desktop Cleaner needs access to the Desktop folder to organize screenshots and files. Desktop Cleaner получает доступ к папке Desktop для сортировки скриншотов и файлов.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSHumanReadableCopyright</key>

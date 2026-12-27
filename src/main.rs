@@ -2,9 +2,10 @@
 //! запускается отдельным процессом (`--settings`), чтобы не держать память.
 
 use desktop_cleaner::engine::start_watcher;
+use desktop_cleaner::lock::FileLock;
 use desktop_cleaner::ui;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -66,9 +67,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let background = args.iter().any(|arg| arg == "--background");
 
-    // Single instance: если фоновый процесс уже жив, не запускаем второй watcher.
-    // При старте через launchd (`--background`) тихо выходим, чтобы включение
-    // автозапуска из настроек не открывало лишнее окно.
+    // Single instance: kernel flock остаётся занятым до завершения основного
+    // процесса, независимо от содержимого старого app.pid.
     let Some(_pid_guard) = PidGuard::acquire(&pid_path)? else {
         if !background {
             if let Err(err) = ui::spawn_settings_window() {
@@ -78,30 +78,46 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     };
 
-    let config_existed = config_path.exists();
-    let mut startup_config =
-        desktop_cleaner::config::Config::load_from(&config_path).unwrap_or_default();
-
-    if !config_existed {
-        // Первый запуск: ставим агент, если так настроено по умолчанию.
-        if startup_config.launch_at_login {
-            if let Err(err) = desktop_cleaner::config::sync_launch_agent(true) {
-                eprintln!("desktop_cleaner: не удалось установить LaunchAgent: {err}");
+    let (mut startup_config, first_run, config_error) =
+        match desktop_cleaner::config::Config::load_from(&config_path) {
+            Ok(config) => (config, false, None),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                (desktop_cleaner::config::Config::default(), true, None)
             }
-        }
-    } else if let Some(actual) = desktop_cleaner::config::launch_agent_status() {
-        // Состояние галочки должно совпадать с реальным положением в системе:
-        // пользователь мог изменить автозапуск через Системные настройки.
-        if actual != startup_config.launch_at_login {
-            startup_config.launch_at_login = actual;
-            if let Err(err) = startup_config.save_to(&config_path) {
-                eprintln!("desktop_cleaner: не удалось сохранить статус автозапуска: {err}");
+            Err(err) => {
+                let message = format!("{}: {err}", config_path.display());
+                eprintln!("desktop_cleaner: {message}; cleanup is paused");
+                let mut paused = desktop_cleaner::config::Config::default();
+                paused.enabled = false;
+                (paused, false, Some(message))
+            }
+        };
+
+    // Не сохраняем ничего в повреждённый config и не меняем его settings на
+    // основании безопасной in-memory заглушки.
+    if config_error.is_none() {
+        if first_run {
+            // Первый запуск: ставим агент, если так настроено по умолчанию.
+            if startup_config.launch_at_login {
+                if let Err(err) = desktop_cleaner::config::sync_launch_agent(true) {
+                    eprintln!("desktop_cleaner: не удалось установить LaunchAgent: {err}");
+                }
+            }
+        } else if let Some(actual) = desktop_cleaner::config::launch_agent_status() {
+            // Состояние галочки должно совпадать с реальным положением в системе:
+            // пользователь мог изменить автозапуск через Системные настройки.
+            if actual != startup_config.launch_at_login {
+                startup_config.launch_at_login = actual;
+                if let Err(err) = startup_config.save_to(&config_path) {
+                    eprintln!("desktop_cleaner: не удалось сохранить статус автозапуска: {err}");
+                }
             }
         }
     }
 
-    // Первый запуск: сразу показываем настройки.
-    if !config_path.exists() {
+    // Первый запуск: сразу показываем настройки. При повреждённом существующем
+    // config этого не делаем автоматически — ошибка показывается в менюбаре.
+    if first_run {
         if let Err(err) = ui::spawn_settings_window() {
             eprintln!("desktop_cleaner: не удалось открыть настройки: {err}");
         }
@@ -141,111 +157,15 @@ fn spawn_watcher_when_ready(
     });
 }
 
-/// Проверяет, жив ли уже основной фоновый процесс по PID-файлу.
-fn another_instance_running(pid_path: &Path) -> bool {
-    let Ok(contents) = fs::read_to_string(pid_path) else {
-        return false;
-    };
-
-    let Ok(pid) = contents.trim().parse::<u32>() else {
-        return false;
-    };
-
-    if pid == std::process::id() || !process_alive(pid) {
-        return false;
-    }
-
-    // PID мог быть переиспользован другим процессом — не блокируем запуск.
-    process_is_desktop_cleaner(pid)
-}
-
-fn process_alive(pid: u32) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
-}
-
-fn process_is_desktop_cleaner(pid: u32) -> bool {
-    let output = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "comm="])
-        .output();
-
-    match output {
-        Ok(output) if output.status.success() => {
-            let comm = String::from_utf8_lossy(&output.stdout);
-            let comm = comm.trim();
-            comm.contains("desktop_cleaner") || comm.contains("Desktop Cleaner")
-        }
-        // Если `ps` недоступен, лучше перестраховаться и не запускать второй watcher.
-        _ => true,
-    }
-}
-
-/// Удаляет PID-файл при выходе основного процесса.
+/// Single-instance guard на том же kernel `flock`, что и operations lock.
 struct PidGuard {
-    path: PathBuf,
-    pid: u32,
+    _lock: FileLock,
 }
 
 impl PidGuard {
-    /// Атомарно занимает PID-файл. `Ok(None)` — уже работает другой экземпляр.
+    /// `Ok(None)` — другой экземпляр удерживает kernel lock.
     fn acquire(path: &Path) -> io::Result<Option<Self>> {
-        if another_instance_running(path) {
-            return Ok(None);
-        }
-
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
-        let pid = std::process::id();
-        for _ in 0..2 {
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-            {
-                Ok(mut file) => {
-                    if let Err(err) = file.write_all(pid.to_string().as_bytes()) {
-                        let _ = fs::remove_file(path);
-                        return Err(err);
-                    }
-                    return Ok(Some(Self {
-                        path: path.to_path_buf(),
-                        pid,
-                    }));
-                }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    // Первый процесс мог только что создать файл и ещё не успеть
-                    // записать PID — даём ему несколько миллисекунд.
-                    for _ in 0..10 {
-                        if another_instance_running(path) {
-                            return Ok(None);
-                        }
-                        thread::sleep(Duration::from_millis(20));
-                    }
-
-                    // Файл остался от упавшего процесса — забираем его себе.
-                    let _ = fs::remove_file(path);
-                }
-                Err(err) => return Err(err),
-            }
-        }
-
-        Ok(None)
-    }
-}
-
-impl Drop for PidGuard {
-    fn drop(&mut self) {
-        // Удаляем только свой PID-файл, чтобы не снести чужой при гонке.
-        let Ok(contents) = fs::read_to_string(&self.path) else {
-            return;
-        };
-        if contents.trim().parse::<u32>().ok() == Some(self.pid) {
-            let _ = fs::remove_file(&self.path);
-        }
+        let lock = FileLock::acquire(path, Duration::ZERO)?;
+        Ok(lock.map(|lock| Self { _lock: lock }))
     }
 }
