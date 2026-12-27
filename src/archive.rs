@@ -7,7 +7,8 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "heic", "gif"];
 const DOCUMENT_EXTENSIONS: &[&str] = &["pdf", "doc", "docx", "txt", "md", "xls", "xlsx"];
@@ -269,8 +270,10 @@ pub fn cleanup_expired_archive(
     days: u32,
     archived_at: &HashMap<PathBuf, SystemTime>,
 ) -> io::Result<usize> {
-    cleanup_expired_archive_with(archive_dir, days, archived_at, |path| {
-        trash::delete(path).map_err(|err| io::Error::other(err.to_string()))
+    cleanup_expired_archive_with(archive_dir, days, archived_at, |victims| {
+        // DeleteMethod::Finder по умолчанию в trash 5.x: один batch-запрос
+        // сохраняет Finder «Put Back» и не создаёт N отдельных AppleScript.
+        trash::delete_all(victims).map_err(|err| io::Error::other(err.to_string()))
     })
 }
 
@@ -278,10 +281,10 @@ pub(crate) fn cleanup_expired_archive_with<F>(
     archive_dir: &Path,
     days: u32,
     archived_at: &HashMap<PathBuf, SystemTime>,
-    mut delete: F,
+    mut delete_batch: F,
 ) -> io::Result<usize>
 where
-    F: FnMut(&Path) -> io::Result<()>,
+    F: FnMut(&[PathBuf]) -> io::Result<()>,
 {
     if !archive_dir.exists() {
         return Ok(0);
@@ -293,7 +296,8 @@ where
         ))
         .unwrap_or(SystemTime::UNIX_EPOCH);
 
-    let mut removed = 0usize;
+    let mut victims: Vec<PathBuf> = Vec::new();
+    let mut date_dirs: Vec<PathBuf> = Vec::new();
 
     for entry in fs::read_dir(archive_dir)? {
         let entry = entry?;
@@ -306,25 +310,54 @@ where
 
         if is_real_dir && (is_date_dir(&name) || is_category_dir(&name)) {
             for child in fs::read_dir(&path)? {
-                let child = child?;
-                let child_path = child.path();
-                if is_expired(&child_path, cutoff, archived_at)? {
-                    delete(&child_path)?;
-                    removed += 1;
+                let child_path = child?.path();
+                if expired_existing_path(&child_path, cutoff, archived_at)? {
+                    victims.push(child_path);
                 }
             }
-
-            // Пустые папки дат убираем, чтобы архив не разрастался.
-            if is_date_dir(&name) && is_dir_empty(&path)? {
-                fs::remove_dir(&path)?;
+            if is_date_dir(&name) {
+                date_dirs.push(path);
             }
-        } else if is_expired(&path, cutoff, archived_at)? {
-            delete(&path)?;
-            removed += 1;
+        } else if expired_existing_path(&path, cutoff, archived_at)? {
+            victims.push(path);
         }
     }
 
-    Ok(removed)
+    if victims.is_empty() {
+        return Ok(0);
+    }
+
+    // Удаляем все объекты одним вызовом. Если batch вернул ошибку, пустые
+    // каталоги не трогаем: иначе можно потерять согласованность с Trash.
+    delete_batch(&victims)?;
+
+    // Пустые папки дат убираем только после успешного batch.
+    for path in date_dirs {
+        if is_dir_empty(&path)? {
+            fs::remove_dir(&path)?;
+        }
+    }
+
+    Ok(victims.len())
+}
+
+fn expired_existing_path(
+    path: &Path,
+    cutoff: SystemTime,
+    archived_at: &HashMap<PathBuf, SystemTime>,
+) -> io::Result<bool> {
+    // symlink_metadata видит и битые ссылки, но не следует по ним. Если объект
+    // исчез после read_dir, просто пропускаем его; другие ошибки метаданных
+    // не маскируем, чтобы не пропустить устаревший объект молча.
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    }
+    match is_expired(path, cutoff, archived_at) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        result => result,
+    }
 }
 
 fn is_date_dir(name: &str) -> bool {
@@ -461,9 +494,126 @@ fn rename_no_overwrite(src: &Path, destination: &Path) -> io::Result<()> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn rename_no_overwrite(src: &Path, destination: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let src = CString::new(src.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))?;
+    let destination = CString::new(destination.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))?;
+
+    // Linux fallback для isolated тестов: renameat2 с RENAME_NOREPLACE не
+    // перезаписывает destination даже при гонке. macOS использует renamex_np.
+    // SAFETY: указатели на NUL-terminating строки живут до завершения вызова.
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            src.as_ptr(),
+            libc::AT_FDCWD,
+            destination.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn rename_no_overwrite(src: &Path, destination: &Path) -> io::Result<()> {
+    if path_is_occupied(destination) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("destination already exists: {}", destination.display()),
+        ));
+    }
     fs::rename(src, destination)
+}
+
+static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Копирует объект через собственный временный каталог на целевом томе.
+///
+/// Временный каталог создаётся атомарно через `create_dir`. Все промежуточные
+/// объекты находятся внутри него, поэтому при ошибке можно удалить только его,
+/// не рискуя удалить чужой `destination` или чужой временный путь.
+fn copy_across_devices(src: &Path, destination: &Path) -> io::Result<()> {
+    let staging = create_staging_dir(destination)?;
+    let result = (|| {
+        let file_name = destination.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{ERR_NO_FILE_NAME}: {}", destination.display()),
+            )
+        })?;
+        let staged = staging.join(file_name);
+        copy_recursive(src, &staged)?;
+        rename_no_overwrite(&staged, destination)?;
+        Ok(())
+    })();
+
+    if let Err(err) = result {
+        // staging принадлежит этому вызову. destination не удаляем ни при
+        // каких условиях, включая AlreadyExists при публикации.
+        if let Err(cleanup_err) = remove_path(&staging) {
+            eprintln!(
+                "desktop_cleaner: не удалось удалить временный каталог {}: {cleanup_err}",
+                staging.display()
+            );
+        }
+        return Err(err);
+    }
+
+    // После публикации внутри staging ничего не осталось. Если внешний
+    // процесс неожиданно добавил туда объект, не трогаем его и не мешаем
+    // успешному переносу исходника.
+    if let Err(err) = fs::remove_dir(&staging) {
+        eprintln!(
+            "desktop_cleaner: не удалось удалить пустой временный каталог {}: {err}",
+            staging.display()
+        );
+    }
+    Ok(())
+}
+
+fn create_staging_dir(destination: &Path) -> io::Result<PathBuf> {
+    let file_name = destination.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{ERR_NO_FILE_NAME}: {}", destination.display()),
+        )
+    })?;
+    let parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+
+    for _ in 0..1000 {
+        let counter = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let staging = parent.join(format!(
+            ".{}.desktop-cleaner-{}-{nanos}-{counter}.tmp",
+            file_name.to_string_lossy(),
+            std::process::id()
+        ));
+        match fs::create_dir(&staging) {
+            Ok(()) => return Ok(staging),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("could not allocate a temporary path near {}", destination.display()),
+    ))
 }
 
 /// Переносит объект, откатываясь на копирование при переносе между дисками.
@@ -471,10 +621,10 @@ pub(crate) fn move_path(src: &Path, destination: &Path) -> io::Result<()> {
     match rename_no_overwrite(src, destination) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
-            if let Err(copy_err) = copy_recursive(src, destination) {
-                let _ = remove_path(destination);
-                return Err(copy_err);
-            }
+            // Копия публикуется только после полного копирования во временный
+            // каталог. При ошибке удаляется только наш staging, никогда
+            // destination, который мог занять другой процесс.
+            copy_across_devices(src, destination)?;
             match remove_path(src) {
                 Ok(()) => Ok(()),
                 // Копия уже надёжно лежит в архиве. Сообщаем об ошибке
@@ -555,31 +705,15 @@ fn copy_file_verified(src: &Path, destination: &Path) -> io::Result<()> {
         .create_new(true)
         .open(destination)?;
 
-    let copied = match io::copy(&mut source, &mut target) {
-        Ok(copied) => copied,
-        Err(err) => {
-            drop(target);
-            let _ = fs::remove_file(destination);
-            return Err(err);
-        }
-    };
-    if let Err(err) = target.flush() {
-        drop(target);
-        let _ = fs::remove_file(destination);
-        return Err(err);
-    }
+    // Не удаляем destination здесь: при EXDEV это путь внутри нашего staging,
+    // а внешний вызов владеет staging и удаляет только его. Это исключает
+    // удаление чужого объекта, если путь был заменён после create_new.
+    let copied = io::copy(&mut source, &mut target)?;
+    target.flush()?;
     drop(target);
 
-    let dst_size = match fs::metadata(destination) {
-        Ok(metadata) => metadata.len(),
-        Err(err) => {
-            let _ = fs::remove_file(destination);
-            return Err(err);
-        }
-    };
-
+    let dst_size = fs::metadata(destination)?.len();
     if copied != src_size || dst_size != src_size {
-        let _ = fs::remove_file(destination);
         return Err(io::Error::other(format!(
             "размер копии не совпадает с оригиналом: {} (src={src_size}, copied={copied}, dst={dst_size})",
             src.display()
@@ -843,13 +977,16 @@ mod tests {
             .set_modified(old_time)
             .expect("set mtime");
 
-        let removed = cleanup_expired_archive_with(&archive, 7, &HashMap::new(), |path| {
-            let file_type = fs::symlink_metadata(path)?.file_type();
-            if file_type.is_dir() {
-                fs::remove_dir_all(path)
-            } else {
-                fs::remove_file(path)
+        let removed = cleanup_expired_archive_with(&archive, 7, &HashMap::new(), |victims| {
+            for path in victims {
+                let file_type = fs::symlink_metadata(path)?.file_type();
+                if file_type.is_dir() {
+                    fs::remove_dir_all(path)?;
+                } else {
+                    fs::remove_file(path)?;
+                }
             }
+            Ok(())
         })
         .expect("cleanup must not fail on the symlink");
 
@@ -879,8 +1016,11 @@ mod tests {
         fs::create_dir_all(&images).unwrap();
         symlink(archive.join("missing-target"), images.join("broken.png")).unwrap();
 
-        let removed = cleanup_expired_archive_with(&archive, 7, &HashMap::new(), |path| {
-            fs::remove_file(path)
+        let removed = cleanup_expired_archive_with(&archive, 7, &HashMap::new(), |victims| {
+            for path in victims {
+                fs::remove_file(path)?;
+            }
+            Ok(())
         })
         .expect("битая ссылка не должна ломать очистку");
 
@@ -915,19 +1055,26 @@ mod tests {
                 .expect("set mtime");
         }
 
-        fn fake_delete(path: &Path) -> io::Result<()> {
-            if path.is_dir() {
-                fs::remove_dir_all(path)
-            } else {
-                fs::remove_file(path)
+        fn fake_delete(paths: &[PathBuf]) -> io::Result<()> {
+            for path in paths {
+                if path.is_dir() {
+                    fs::remove_dir_all(path)?;
+                } else {
+                    fs::remove_file(path)?;
+                }
             }
+            Ok(())
         }
 
-        let removed =
-            cleanup_expired_archive_with(&archive, 7, &HashMap::new(), fake_delete)
-                .expect("cleanup archive");
+        let mut batch_sizes = Vec::new();
+        let removed = cleanup_expired_archive_with(&archive, 7, &HashMap::new(), |victims| {
+            batch_sizes.push(victims.len());
+            fake_delete(victims)
+        })
+        .expect("cleanup archive");
 
         assert_eq!(removed, 4);
+        assert_eq!(batch_sizes, vec![4], "all victims must use one Trash batch");
         assert!(!old_dated.exists());
         assert!(!old_only_day.exists());
         assert!(!old_image.exists());
@@ -939,6 +1086,30 @@ mod tests {
             "опустевшая папка даты должна быть удалена"
         );
         assert!(archive.join("2026-01-01").exists());
+    }
+
+    #[test]
+    fn failed_trash_batch_keeps_date_directory() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let archive = root.path().join("archive");
+        let old = archive.join("2026-01-01").join("old.txt");
+        write(&old, "old");
+        let old_time = SystemTime::now() - Duration::from_secs(10 * 86_400);
+        fs::File::open(&old)
+            .unwrap()
+            .set_modified(old_time)
+            .expect("set mtime");
+
+        let result = cleanup_expired_archive_with(&archive, 7, &HashMap::new(), |_| {
+            Err(io::Error::other("simulated Trash failure"))
+        });
+
+        assert!(result.is_err(), "Trash error must be returned");
+        assert!(old.exists(), "failed batch must not remove the victim");
+        assert!(
+            archive.join("2026-01-01").is_dir(),
+            "date directory must remain after a failed batch"
+        );
     }
 
     #[test]
@@ -999,8 +1170,11 @@ mod tests {
         let mut archived_at = HashMap::new();
         archived_at.insert(old.clone(), SystemTime::now());
 
-        let removed = cleanup_expired_archive_with(&archive, 7, &archived_at, |path| {
-            fs::remove_file(path)
+        let removed = cleanup_expired_archive_with(&archive, 7, &archived_at, |victims| {
+            for path in victims {
+                fs::remove_file(path)?;
+            }
+            Ok(())
         })
         .expect("cleanup archive");
 
@@ -1008,7 +1182,7 @@ mod tests {
         assert!(old.exists(), "старый по mtime документ должен остаться в архиве");
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     #[test]
     fn move_path_never_overwrites_existing_file_or_broken_symlink() {
         use std::os::unix::fs::symlink;

@@ -191,10 +191,8 @@ pub fn validate_desktop_dir(path: &Path) -> io::Result<()> {
 /// путь iCloud, а затем `$HOME/Desktop`. Домашняя папка вместо Рабочего
 /// стола никогда не подставляется.
 pub fn resolve_desktop_dir() -> Option<PathBuf> {
-    if let Some(desktop) = dirs::desktop_dir() {
-        if desktop.exists() {
-            return Some(desktop);
-        }
+    if let Some(desktop) = dirs::desktop_dir().filter(|path| path.is_dir()) {
+        return Some(canonical_existing_path(desktop));
     }
 
     if let Some(home) = dirs::home_dir() {
@@ -204,12 +202,24 @@ pub fn resolve_desktop_dir() -> Option<PathBuf> {
             .join("com~apple~CloudDocs")
             .join("Desktop");
         if icloud.is_dir() {
-            return Some(icloud);
+            return Some(canonical_existing_path(icloud));
         }
-        return Some(home.join("Desktop")).filter(|path| path.exists());
+
+        let local = home.join("Desktop");
+        if local.is_dir() {
+            return Some(canonical_existing_path(local));
+        }
     }
 
     None
+}
+
+/// Возвращает канонический путь, чтобы сравнение с Desktop не зависело от
+/// симлинков и lexical path iCloud Drive. Если канонизация временно
+/// недоступна, сохраняем исходный путь: `validate_desktop_dir` покажет ошибку
+/// вместо подмены домашней папки.
+fn canonical_existing_path(path: PathBuf) -> PathBuf {
+    fs::canonicalize(&path).unwrap_or(path)
 }
 
 /// Определяет язык системы macOS по `AppleLocale` / `LANG`.
@@ -258,9 +268,23 @@ impl Config {
 
     /// Загрузить настройки из `config.json`.
     ///
-    /// Если файла ещё нет, возвращается конфигурация по умолчанию.
+    /// Отсутствие файла является отдельной ошибкой `NotFound`: вызывающий
+    /// код сам решает, разрешён ли первый запуск. Ошибки чтения и разбора
+    /// существующего файла никогда не заменяются дефолтными настройками.
     pub fn load() -> io::Result<Self> {
         Self::load_from(CONFIG_FILE)
+    }
+
+    /// Загружает настройки либо дефолтные только для действительно отсутствующего файла.
+    ///
+    /// Это удобно для первого запуска. Повреждённый или недоступный существующий
+    /// `config.json` по-прежнему возвращает ошибку и не перезаписывается.
+    pub fn load_or_default(path: impl AsRef<Path>) -> io::Result<Self> {
+        match Self::load_from(path) {
+            Ok(config) => Ok(config),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(err),
+        }
     }
 
     /// Сохранить настройки в `config.json`.
@@ -270,13 +294,26 @@ impl Config {
 
     /// Загрузить настройки из произвольного пути (удобно для тестов).
     pub fn load_from(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref();
         match fs::read_to_string(path) {
             Ok(contents) => {
                 let mut config: Self = serde_json::from_str(&contents).map_err(invalid_data)?;
                 config.migrate_legacy_defaults();
                 Ok(config)
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                // `read_to_string` также возвращает NotFound для висячей
+                // символической ссылки. Такой путь существует, поэтому нельзя
+                // считать его первым запуском и использовать дефолты.
+                match fs::symlink_metadata(path) {
+                    Ok(_) => Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("config path exists but is not readable: {}", path.display()),
+                    )),
+                    Err(metadata_err) if metadata_err.kind() == io::ErrorKind::NotFound => Err(err),
+                    Err(metadata_err) => Err(metadata_err),
+                }
+            }
             Err(err) => Err(err),
         }
     }
@@ -602,7 +639,14 @@ mod tests {
         let loaded = Config::load_from(&path).expect("load");
 
         assert_eq!(loaded, config);
-        assert!(Config::load_from(dir.path().join("missing.json")).is_ok());
+        let missing = dir.path().join("missing.json");
+        assert_eq!(
+            Config::load_from(&missing)
+                .expect_err("missing config is not an existing config")
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(Config::load_or_default(&missing).is_ok());
     }
 
     #[test]
@@ -729,6 +773,66 @@ mod tests {
         assert!(err.to_string().contains(ERR_DESKTOP_UNAVAILABLE));
 
         validate_desktop_dir(root.path()).expect("existing readable directory is valid");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_desktop_path_resolves_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let target = dir.path().join("iCloud-Desktop");
+        fs::create_dir(&target).expect("create target");
+        let link = dir.path().join("Desktop");
+        symlink(&target, &link).expect("create Desktop symlink");
+
+        assert_eq!(
+            canonical_existing_path(link),
+            fs::canonicalize(target).expect("canonical target")
+        );
+    }
+
+    #[test]
+    fn invalid_existing_config_is_not_replaced_by_defaults() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.json");
+        let broken = "{ definitely not valid json";
+        fs::write(&path, broken).expect("write broken config");
+
+        let err = Config::load_from(&path).expect_err("broken config must be an error");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(Config::load_or_default(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+    }
+
+    #[test]
+    fn unreadable_existing_config_is_not_replaced_by_defaults() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.json");
+        fs::create_dir(&path).expect("create unreadable config path");
+
+        assert!(Config::load_or_default(&path).is_err());
+        assert!(path.is_dir(), "existing config path must not be replaced");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_config_symlink_is_not_a_missing_first_run() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.json");
+        symlink(dir.path().join("missing-target"), &path).expect("create dangling symlink");
+
+        let err = Config::load_or_default(&path)
+            .expect_err("dangling config symlink must fail closed");
+        assert_ne!(err.kind(), io::ErrorKind::NotFound);
+        assert!(
+            fs::symlink_metadata(&path)
+                .expect("symlink must remain")
+                .file_type()
+                .is_symlink()
+        );
     }
 
     #[test]

@@ -12,6 +12,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -34,62 +35,76 @@ pub fn settings_marker_path(config_path: &Path) -> PathBuf {
     config_path.with_file_name(SETTINGS_MARKER)
 }
 
-/// Эксклюзивный лок на файл. Освобождается при `Drop`.
+/// Эксклюзивный kernel lock на открытый файл. Дескриптор хранится в гарде,
+/// поэтому lock освобождается при закрытии файла или смерти процесса.
 pub struct FileLock {
-    path: PathBuf,
-    pid: u32,
+    _file: fs::File,
 }
 
 impl FileLock {
     /// Пытается взять лок в течение `timeout`.
     ///
-    /// `Ok(None)` — лок занят другим процессом/потоком.
+    /// `Ok(None)` — лок занят другим процессом/потоком. Содержимое файла и
+    /// PID больше не используются для определения владельца: только `flock`
+    /// определяет, свободен ли inode.
     pub fn acquire(path: &Path, timeout: Duration) -> io::Result<Option<Self>> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
 
+        // Не create_new: lock-файл может остаться после падения процесса.
+        // Открываем один и тот же inode и просим ядро заблокировать его.
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(path)?;
         let deadline = Instant::now() + timeout;
+
         loop {
-            match OpenOptions::new().write(true).create_new(true).open(path) {
-                Ok(mut file) => {
-                    let pid = std::process::id();
-                    if let Err(err) = write!(file, "{pid}") {
-                        let _ = fs::remove_file(path);
-                        return Err(err);
-                    }
-                    return Ok(Some(Self {
-                        path: path.to_path_buf(),
-                        pid,
-                    }));
+            // SAFETY: дескриптор открыт и принадлежит `file`; flock не
+            // сохраняет указатель и не меняет Rust-собственность дескриптора.
+            let result = unsafe {
+                libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB)
+            };
+            if result == 0 {
+                // PID нужен только для диагностики. Kernel lock уже получен;
+                // сам PID права на лок не даёт.
+                if let Err(err) = write_owner(&mut file) {
+                    return Err(err);
                 }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    if lock_is_stale(path) {
-                        // Владелец умер, не успев удалить файл.
-                        let _ = fs::remove_file(path);
-                        continue;
-                    }
-
-                    if Instant::now() >= deadline {
-                        return Ok(None);
-                    }
-                    thread::sleep(Duration::from_millis(50));
-                }
-                Err(err) => return Err(err),
+                return Ok(Some(Self { _file: file }));
             }
+
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                if Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                continue;
+            }
+            if err.kind() != io::ErrorKind::WouldBlock {
+                return Err(err);
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            thread::sleep(Duration::from_millis(50).min(remaining));
         }
     }
 }
 
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        // Удаляем только свой лок: если файл пересоздал другой процесс,
-        // не трогаем его.
-        if read_pid(&self.path) == Some(self.pid) {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
+fn write_owner(file: &mut fs::File) -> io::Result<()> {
+    file.set_len(0)?;
+    write!(file, "{}", std::process::id())?;
+    file.flush()
 }
+
+// FileLock намеренно не реализует Drop: удаление lock-файла создаёт гонку с
+// другим процессом, который уже открыл старый inode. Закрытие `_file` в конце
+// жизни гарда автоматически снимает kernel lock, а файл остаётся на месте.
 
 /// Маркер «окно настроек открыто». Удаляется при `Drop`.
 pub struct SettingsPresence {
@@ -137,17 +152,6 @@ pub fn settings_window_open(config_path: &Path) -> bool {
     }
 }
 
-fn lock_is_stale(path: &Path) -> bool {
-    match read_pid(path) {
-        // Живой владелец блокировки — не устаревшая, сколько бы она ни
-        // висела: долгая уборка не должна позволять второму процессу
-        // захватить лок и начать параллельные перемещения.
-        Some(pid) => !pid_alive(pid),
-        // Пустой/битый лок — ждём пару секунд, затем считаем зависшим.
-        None => modified_ago(path).is_some_and(|age| age > EMPTY_MARKER_GRACE),
-    }
-}
-
 fn read_pid(path: &Path) -> Option<u32> {
     let contents = fs::read_to_string(path).ok()?;
     contents.trim().parse().ok()
@@ -171,6 +175,7 @@ fn pid_alive(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Barrier};
 
     #[test]
     fn lock_is_exclusive_and_released_on_drop() {
@@ -188,50 +193,60 @@ mod tests {
         );
 
         drop(first);
+        // Параллельные тесты могут породить дочерний процесс, который на
+        // мгновение унаследует fd с локом; ждём освобождения, а не требуем
+        // его строго синхронно.
         assert!(
-            FileLock::acquire(&path, Duration::ZERO)
+            FileLock::acquire(&path, Duration::from_secs(5))
                 .expect("acquire after drop")
-                .is_some()
+                .is_some(),
+            "лок должен освободиться после Drop"
         );
+        assert!(path.exists(), "lock-файл не должен удаляться при Drop");
     }
 
     #[test]
-    fn stale_lock_from_dead_process_is_reclaimed() {
+    fn stale_pid_text_does_not_bypass_kernel_lock() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join(OPERATIONS_LOCK);
 
-        // PID, который почти наверняка не существует.
+        // Старое содержимое не означает, что kernel lock занят или свободен.
         fs::write(&path, "999999").expect("write stale lock");
-
-        let lock = FileLock::acquire(&path, Duration::from_secs(1))
+        let lock = FileLock::acquire(&path, Duration::ZERO)
             .expect("acquire")
-            .expect("stale lock must be reclaimed");
+            .expect("unlocked stale file must be usable");
         drop(lock);
+        assert!(path.exists());
     }
 
     #[test]
-    fn live_lock_is_not_stale_even_when_old() {
+    fn concurrent_attempts_have_exactly_one_owner() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join(OPERATIONS_LOCK);
-        fs::write(&path, std::process::id().to_string()).expect("write live lock");
+        const WORKERS: usize = 16;
+        let start = Arc::new(Barrier::new(WORKERS));
+        let mut handles = Vec::new();
 
-        // Имитируем долгую уборку: лок старше прежнего 10-минутного порога,
-        // но процесс-владелец жив.
-        let old = std::time::SystemTime::now() - Duration::from_secs(20 * 60);
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .expect("open lock for mtime")
-            .set_modified(old)
-            .expect("set mtime");
+        for _ in 0..WORKERS {
+            let path = path.clone();
+            let start = start.clone();
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                FileLock::acquire(&path, Duration::ZERO).expect("acquire attempt")
+            }));
+        }
 
-        assert!(
-            FileLock::acquire(&path, Duration::ZERO)
-                .expect("acquire attempt")
-                .is_none(),
-            "живой PID не должен считаться зависшим по возрасту лока"
-        );
-        assert!(path.exists(), "лок живого процесса нельзя удалять");
+        let mut guards = Vec::new();
+        for handle in handles {
+            if let Some(guard) = handle.join().expect("worker") {
+                guards.push(guard);
+            }
+        }
+        assert_eq!(guards.len(), 1, "должен остаться ровно один владелец");
+        drop(guards);
+        assert!(FileLock::acquire(&path, Duration::from_secs(5))
+            .expect("acquire after workers")
+            .is_some());
     }
 
     #[test]
