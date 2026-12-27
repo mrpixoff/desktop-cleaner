@@ -193,10 +193,14 @@ mod tests {
         );
 
         drop(first);
+        // Параллельные тесты могут породить дочерний процесс, который на
+        // мгновение унаследует fd с локом; ждём освобождения, а не требуем
+        // его строго синхронно.
         assert!(
-            FileLock::acquire(&path, Duration::ZERO)
+            FileLock::acquire(&path, Duration::from_secs(5))
                 .expect("acquire after drop")
-                .is_some()
+                .is_some(),
+            "лок должен освободиться после Drop"
         );
         assert!(path.exists(), "lock-файл не должен удаляться при Drop");
     }
@@ -240,7 +244,7 @@ mod tests {
         }
         assert_eq!(guards.len(), 1, "должен остаться ровно один владелец");
         drop(guards);
-        assert!(FileLock::acquire(&path, Duration::ZERO)
+        assert!(FileLock::acquire(&path, Duration::from_secs(5))
             .expect("acquire after workers")
             .is_some());
     }
